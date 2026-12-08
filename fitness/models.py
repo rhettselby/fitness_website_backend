@@ -93,6 +93,10 @@ class Sport(Workout):
     level = models.CharField(max_length = 75, blank=True, choices = CHOICES, default="recreational")
     external_id = models.CharField(max_length=100, null=True, blank=True)
 
+    @property
+    def workout_type(self):
+        return 'sport'
+
 class Booze(Workout):
     number_of_drinks = models.IntegerField(default=1)
     drinks = models.JSONField(default=list)

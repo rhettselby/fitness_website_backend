@@ -1,3 +1,5 @@
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 import json
 from django.http import JsonResponse
 from django.shortcuts import render, redirect
@@ -507,3 +509,50 @@ def add_image(request, workout_id):
     
     except Exception as e:
         return JsonResponse({"error": str(e)}, status = 500)
+    
+
+WORKOUT_MODELS ={
+    'cardio': Cardio,
+    'gym': Gym,
+    'sport': Sport,
+}
+
+@csrf_exempt
+def update_date(request, workout_id, workout_type):
+    if request.method != 'PATCH':
+        return JsonResponse({"error": "Only PATCH requests allowed"}, status = 405)
+    
+    try:
+        user = get_user_from_token(request)
+        if not user:
+            return JsonResponse({"Error": "Authentication failed"}, status = 401)
+        
+        model = WORKOUT_MODELS.get(workout_type, None)
+        if not model:
+            return JsonResponse({"Error": f"Invalid workout type: {workout_type}"}, status=404)
+        try:
+            workout = model.objects.get(id=workout_id, user=user)
+        except model.DoesNotExist:
+            return JsonResponse({"Error": "Workout not found"}, status=404)
+        
+        
+        try:
+            new_date = parse_datetime(json.loads(request.body)["date"])
+        except (ValueError, KeyError, TypeError):
+            new_date = None
+        if new_date is None:
+            return JsonResponse({"error": "Body must include an ISO datetime in 'date'"}, status=400)
+        if timezone.is_naive(new_date):
+            new_date = timezone.make_aware(new_date)
+
+        workout.date = new_date
+        workout.save(update_fields=["date"])
+        return JsonResponse({"message": "Date updated", "date": workout.date.isoformat()})
+    
+    except Exception as e:
+        return JsonResponse({"Error": str(e)}, status=500)
+
+
+        
+        
+

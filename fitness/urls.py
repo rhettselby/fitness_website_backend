@@ -13,4 +13,5 @@ urlpatterns = [
   path("api/comments/", views.add_comment_api_jwt, name = 'add_comment_api_jwt'),
   path("api/likes/", views.toggle_like_api_jwt, name = 'toggle_like_api_jwt'),
   path("api/add-image/<int:workout_id>/", views.add_image, name = 'add_image'),
+  path("api/update_date/<int:workout_id>/<str:workout_type>/", views.update_date, name='update_date'),
 ]
