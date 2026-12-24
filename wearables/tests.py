@@ -8,12 +8,14 @@ dead token forever). These tests pin down the intended behaviour of the shared
 """
 
 import json
+import time
 from datetime import timedelta
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from django.contrib.auth.models import User
-from django.core import mail
+from django.core import mail, signing
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -659,3 +661,62 @@ class TokenCheckTests(WearableTestCase):
         self.user.delete()
         resp = self.client.post(reverse('wearables:sync_whoop'), HTTP_AUTHORIZATION=f'Bearer {token}')
         self.assertEqual(resp.status_code, 401)
+
+
+PROVIDERS = ('oura', 'strava', 'whoop')
+TOKEN_OK = {"access_token": "A9", "refresh_token": "R9", "expires_in": 3600,
+            "user_id": 777, "athlete": {"id": 777}}
+
+
+class OAuthStateTests(WearableTestCase):
+    """The callback links whoever the state names, so it must only accept a state we issued."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = User.objects.create_user(username='other', password='pw')
+
+    def callback(self, provider, state):
+        return self.client.get(reverse(f'wearables:{provider}_callback'), {'code': 'c', 'state': state})
+
+    def bad_states(self, provider):
+        """States that name self.user but were not issued to them for this provider just now."""
+        other_provider = next(p for p in PROVIDERS if p != provider)
+        # someone else's genuine state, with the payload swapped for one naming self.user
+        _, signature = views.make_state(self.other, provider).split(':', 1)
+        payload = signing.b64_encode(json.dumps({"user": self.user.id, "provider": provider}).encode()).decode()
+        with mock.patch('django.core.signing.time.time', return_value=time.time() - views.STATE_MAX_AGE - 1):
+            expired = views.make_state(self.user, provider)
+        self.assertEqual(signing.loads(expired, salt=views.STATE_SALT)['user'], self.user.id)  # only its age is wrong
+        return {
+            'plain user id': str(self.user.id),
+            'old whoop format': f'abc_{self.user.id}',
+            'edited': f'{payload}:{signature}',
+            'expired': expired,
+            'other provider': views.make_state(self.user, other_provider),
+        }
+
+    def test_state_from_the_connect_view_links_that_user(self):
+        post, get = self.patch_http(post={'return_value': FakeResponse(200, TOKEN_OK)},
+                                    get={'return_value': FakeResponse(200, {"id": "777"})})
+        for provider in PROVIDERS:
+            with self.subTest(provider):
+                resp = self.client.get(reverse(f'wearables:{provider}_connect'),
+                                       HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.user)}')
+                state = parse_qs(urlsplit(resp.json()['auth_url']).query)['state'][0]
+
+                self.assertEqual(self.callback(provider, state).status_code, 302)
+                conn = WearableConnection.objects.get(device_type=provider)
+                self.assertEqual(conn.user, self.user)
+                self.assertEqual(conn.access_token, 'A9')
+
+    def test_forged_or_stale_state_is_rejected_before_contacting_the_provider(self):
+        post, get = self.patch_http()
+        for provider in PROVIDERS:
+            self.make_connection(device_type=provider)
+            for label, state in self.bad_states(provider).items():
+                with self.subTest(provider=provider, state=label):
+                    before = list(WearableConnection.objects.order_by('id').values())
+                    self.assertEqual(self.callback(provider, state).status_code, 400)
+                    post.assert_not_called()
+                    get.assert_not_called()
+                    self.assertEqual(list(WearableConnection.objects.order_by('id').values()), before)

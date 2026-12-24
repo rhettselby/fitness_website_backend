@@ -6,10 +6,12 @@ from django.views.decorators.csrf import csrf_exempt
 from rest_framework_simplejwt.tokens import AccessToken
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from django.contrib.auth.models import User
+from django.core import signing
 from django.db import transaction
 from django.db.models import F, Q
 import os
 from datetime import timedelta
+from urllib.parse import quote
 from .models import WearableConnection
 from fitness.models import Cardio, Sport
 from profile_page.models import Profile
@@ -20,7 +22,6 @@ import json
 from django.shortcuts import redirect
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
-import secrets
 
 
 OURA_CLIENT_ID = os.environ.get('OURA_CLIENT_ID')
@@ -54,6 +55,29 @@ def get_user_from_token(request):
         return User.objects.get(id=user_id)
     except (InvalidToken, TokenError, User.DoesNotExist):
         return None
+
+
+##### OAuth state #####
+#
+# The provider hands `state` back to our callback, which uses it to decide whose account to
+# link. It is signed so that only a state we issued, for that provider, in the last few
+# minutes is accepted; a bare user ID would let anyone link their device to another account.
+
+STATE_SALT = "wearables.oauth"
+STATE_MAX_AGE = 600  # seconds
+
+
+def make_state(user, provider):
+    return signing.dumps({"user": user.id, "provider": provider}, salt=STATE_SALT)
+
+
+def read_state(state, provider):
+    """The user ID in a state we issued for this provider, or None if it is invalid or expired."""
+    try:
+        data = signing.loads(state, salt=STATE_SALT, max_age=STATE_MAX_AGE)
+    except signing.BadSignature:  # also covers expired states
+        return None
+    return data["user"] if data["provider"] == provider else None
 
 
 ##### OAuth token refresh (shared by Oura / Strava / Whoop) #####
@@ -360,7 +384,7 @@ def oura_connect(request):
         f"redirect_uri={OURA_REDIRECT_URI}&"
         f"response_type=code&"
         f"scope=daily workout&"
-        f"state={user.id}"
+        f"state={quote(make_state(user, 'oura'))}"
     )
 
     return JsonResponse({"auth_url": auth_url})
@@ -370,10 +394,14 @@ def oura_connect(request):
 def oura_callback(request):
 
     code = request.GET.get('code')
-    user_id = request.GET.get('state')
+    state = request.GET.get('state')
 
-    if not code or not user_id:
+    if not code or not state:
         return JsonResponse({"error": "Invalid callback"}, status = 400)
+
+    user_id = read_state(state, 'oura')
+    if user_id is None:
+        return JsonResponse({"error": "Invalid state parameter"}, status = 400)
 
     try:
         user = User.objects.get(id=user_id)
@@ -619,7 +647,7 @@ def strava_connect(request):
         f"redirect_uri={STRAVA_REDIRECT_URI}&"
         f"response_type=code&"
         f"scope=activity:read_all&"
-        f"state={user.id}"
+        f"state={quote(make_state(user, 'strava'))}"
     )
 
     return JsonResponse({"auth_url": auth_url})
@@ -629,10 +657,14 @@ def strava_connect(request):
 def strava_callback(request):
 
     code = request.GET.get('code')
-    user_id = request.GET.get('state')
+    state = request.GET.get('state')
 
-    if not code or not user_id:
+    if not code or not state:
         return JsonResponse({"error": "Invalid callback"}, status = 400)
+
+    user_id = read_state(state, 'strava')
+    if user_id is None:
+        return JsonResponse({"error": "Invalid state parameter"}, status = 400)
 
     try:
         user = User.objects.get(id=user_id)
@@ -1061,16 +1093,13 @@ def whoop_connect(request):
     if not user:
         return JsonResponse({'error': 'Authentication Required'}, status=401)
     
-    # Generate a secure state parameter that includes user ID
-    state = f"{secrets.token_urlsafe(16)}_{user.id}"
-    
     auth_url = (
         f"https://api.prod.whoop.com/oauth/oauth2/auth?"
         f"client_id={WHOOP_CLIENT_ID}&"
         f"redirect_uri={WHOOP_REDIRECT_URI}&"
         f"response_type=code&"
         f"scope=read:profile%20read:workout%20offline&"
-        f"state={state}"
+        f"state={quote(make_state(user, 'whoop'))}"
     )
     
     return JsonResponse({"auth_url": auth_url})
@@ -1101,14 +1130,12 @@ def whoop_callback(request):
             }
         }, status=400)
     
-    # Securely extract user ID from state
+    user_id = read_state(state, 'whoop')
+    if user_id is None:
+        logger.error("Invalid state parameter")
+        return JsonResponse({"error": "Invalid state parameter"}, status=400)
+
     try:
-        parts = state.split('_')
-        if len(parts) < 2:
-            logger.error("Invalid state parameter")
-            return JsonResponse({"error": "Invalid state parameter"}, status=400)
-        
-        user_id = parts[-1]
         user = User.objects.get(id=user_id)
         logger.info(f"User identified: {user.username}")
     except User.DoesNotExist:
