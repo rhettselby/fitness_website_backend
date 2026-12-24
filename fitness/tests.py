@@ -14,6 +14,7 @@ from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework_simplejwt.tokens import AccessToken
 
 from groups.tasks import VERIFICATION_BONUS, verify_workout_image
@@ -158,6 +159,20 @@ class WorkoutPhotoViewTests(TestCase):
         self.assertEqual(self.add_image(run, "booze", self.alice).status_code, 404)
         verify.delay.assert_not_called()
 
+    def test_replacing_a_photo_deletes_the_old_one_from_cloudinary(self, upload, verify):
+        run = Cardio.objects.create(user=self.alice, activity="Running")
+
+        with mock.patch("fitness.views.delete_cloudinary_photos") as delete_photos:
+            self.add_image(run, "cardio", self.alice)  # the first photo replaces nothing
+            delete_photos.delay.assert_not_called()
+
+            upload.return_value = CloudinaryResource(
+                "workouts/new", format="jpg", version=1, type="upload", resource_type="image"
+            )
+            self.assertEqual(self.add_image(run, "cardio", self.alice).status_code, 201)
+
+        delete_photos.delay.assert_called_once_with(["workouts/abc"])
+
     def test_booze_photo_is_not_sent_for_verification(self, upload, verify):
         res = self.post("/api/fitness/add/booze/", self.alice, {"number_of_drinks": 2, "drinks": '["beer"]'})
 
@@ -222,3 +237,43 @@ class LikeTests(TestCase):
 
         logged_out_run = self.feed()[("cardio", self.run.id)]
         self.assertEqual((logged_out_run["like_count"], logged_out_run["liked"]), (2, False))
+
+
+class AddWorkoutDateTests(TestCase):
+    def setUp(self):
+        self.alice = make_user("alice")
+
+    def add(self, workout_type, data):
+        return self.client.post(
+            f"/api/fitness/add/{workout_type}/", data, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.alice)}"
+        )
+
+    def test_each_endpoint_saves_the_date_it_is_given(self):
+        date = "2026-12-20T10:00:00-08:00"
+        workouts = [
+            (Gym, "gym", {"activity": "Push day"}),
+            (Cardio, "cardio", {"activity": "Running", "duration": 30}),
+            (Sport, "sport", {"sport": "Basketball", "duration": 60, "level": "recreational"}),
+        ]
+        for model, workout_type, fields in workouts:
+            res = self.add(workout_type, {**fields, "date": date})
+
+            self.assertEqual(res.status_code, 201, res.content)
+            self.assertEqual(model.objects.get().date.isoformat(), "2026-12-20T18:00:00+00:00")
+
+    def test_without_a_date_the_workout_is_saved_as_now(self):
+        before = timezone.now()
+
+        res = self.add("cardio", {"activity": "Running", "duration": 30})
+
+        self.assertEqual(res.status_code, 201)
+        self.assertGreaterEqual(Cardio.objects.get().date, before)
+
+    def test_invalid_date_is_rejected_without_saving_or_scoring(self):
+        res = self.add("cardio", {"activity": "Running", "duration": 30, "date": "yesterday"})
+
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("date", res.json()["errors"])
+        self.assertFalse(Cardio.objects.exists())
+        self.alice.profile.refresh_from_db()
+        self.assertEqual(self.alice.profile.score, 0)

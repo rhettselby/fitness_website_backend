@@ -22,5 +22,6 @@ urlpatterns = [
     path('api/register-jwt/', views.register_api_jwt, name='register_jwt'),
     path('api/login-jwt/', views.login_view_api_jwt, name='login_jwt'),
     path('api/check-auth-jwt/', views.check_auth_api_jwt, name='check_auth_jwt'),
+    path('api/delete-account-jwt/', views.delete_account_api_jwt, name='delete_account_jwt'),
 
 ]

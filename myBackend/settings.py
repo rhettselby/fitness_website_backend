@@ -11,11 +11,12 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 from pathlib import Path
-
 import os
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 
 
 # Quick-start development settings - unsuitable for production
@@ -26,14 +27,6 @@ SECRET_KEY = os.environ['DJANGO_SECRET_KEY']
 # SECURITY WARNING: don't run with debug turned on in production!
 # Set DEBUG based on an environment variable. Default to False in production.
 DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True' # Set DJANGO_DEBUG=True in local .env
-
-ALLOWED_HOSTS = [
-    ".up.railway.app",
-    "fitness-website-backend.up.railway.app",
-    "localhost",
-    "127.0.0.1"
-]
-# Application definition
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -207,6 +200,8 @@ ALLOWED_HOSTS = [
     "localhost",
     "127.0.0.1"
 ]
+
+ALLOWED_HOSTS += os.environ.get("DEV_HOSTS", "").split()
 
 # Keep the rest of your CORS settings
 CORS_ALLOW_METHODS = [

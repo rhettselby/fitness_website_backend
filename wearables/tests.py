@@ -7,6 +7,8 @@ dead token forever). These tests pin down the intended behaviour of the shared
 ``ensure_fresh_token`` helper and the sync functions that use it.
 """
 
+import base64
+import hashlib
 import json
 import time
 from datetime import timedelta
@@ -24,7 +26,7 @@ from rest_framework_simplejwt.tokens import AccessToken
 from fitness.models import Cardio, Sport
 from notifications.tasks import send_wearable_reconnect_email
 from profile_page.models import Profile
-from . import views
+from . import tasks, views
 from .models import WearableConnection
 from .views import (CONFIG_ERROR, REFRESH_FAILURE_LIMIT, TOKEN_REJECTED, TRANSIENT,
                     TokenRefreshError, add_workout, classify_refresh_failure, ensure_fresh_token,
@@ -72,7 +74,7 @@ class WearableTestCase(TestCase):
         Profile.objects.create(user=self.user)
         # sync functions read the client id/secret from module globals populated from env
         for name in ('WHOOP_CLIENT_ID', 'WHOOP_CLIENT_SECRET', 'OURA_CLIENT_ID', 'OURA_CLIENT_SECRET',
-                     'STRAVA_CLIENT_ID', 'STRAVA_CLIENT_SECRET'):
+                     'STRAVA_CLIENT_ID', 'STRAVA_CLIENT_SECRET', 'GARMIN_CLIENT_ID', 'GARMIN_CLIENT_SECRET'):
             p = mock.patch.object(views, name, f'test-{name.lower()}')
             p.start()
             self.addCleanup(p.stop)
@@ -645,7 +647,8 @@ class TokenCheckTests(WearableTestCase):
 
     def test_sync_endpoints_require_a_valid_bearer_token(self):
         valid = str(AccessToken.for_user(self.user))
-        for name in ('wearables:sync_oura', 'wearables:sync_strava', 'wearables:sync_whoop'):
+        for name in ('wearables:sync_oura', 'wearables:sync_strava', 'wearables:sync_whoop',
+                     'wearables:sync_garmin'):
             with self.subTest(name):
                 self.assertEqual(self.client.post(reverse(name)).status_code, 401)
                 for header in ('Bearer not-a-jwt', f'Token {valid}', 'Bearer '):
@@ -663,7 +666,7 @@ class TokenCheckTests(WearableTestCase):
         self.assertEqual(resp.status_code, 401)
 
 
-PROVIDERS = ('oura', 'strava', 'whoop')
+PROVIDERS = ('oura', 'strava', 'whoop', 'garmin')
 TOKEN_OK = {"access_token": "A9", "refresh_token": "R9", "expires_in": 3600,
             "user_id": 777, "athlete": {"id": 777}}
 
@@ -697,7 +700,7 @@ class OAuthStateTests(WearableTestCase):
 
     def test_state_from_the_connect_view_links_that_user(self):
         post, get = self.patch_http(post={'return_value': FakeResponse(200, TOKEN_OK)},
-                                    get={'return_value': FakeResponse(200, {"id": "777"})})
+                                    get={'return_value': FakeResponse(200, {"id": "777", "userId": "777"})})
         for provider in PROVIDERS:
             with self.subTest(provider):
                 resp = self.client.get(reverse(f'wearables:{provider}_connect'),
@@ -720,3 +723,266 @@ class OAuthStateTests(WearableTestCase):
                     post.assert_not_called()
                     get.assert_not_called()
                     self.assertEqual(list(WearableConnection.objects.order_by('id').values()), before)
+
+
+GARMIN_PING_URL = ('https://apis.garmin.com/wellness-api/rest/activities'
+                   '?uploadStartTimeInSeconds=1&uploadEndTimeInSeconds=2&token=pull-token')
+
+
+def garmin_activity(activity_type='RUNNING', minutes=30, hours_ago=3, summary_id='g-1', **extra):
+    start = timezone.now() - timedelta(hours=hours_ago)
+    return {"summaryId": summary_id, "activityId": 5001, "activityType": activity_type,
+            "startTimeInSeconds": int(start.timestamp()), "durationInSeconds": minutes * 60,
+            "averageSpeedInMetersPerSecond": 3.5, **extra}
+
+
+class GarminTests(WearableTestCase):
+    def auth(self):
+        return {'HTTP_AUTHORIZATION': f'Bearer {AccessToken.for_user(self.user)}'}
+
+    def connect(self):
+        """Go through the connect view; returns the query of the link the user is sent to."""
+        resp = self.client.get(reverse('wearables:garmin_connect'), **self.auth())
+        url = urlsplit(resp.json()['auth_url'])
+        self.assertEqual(f'{url.scheme}://{url.netloc}{url.path}', 'https://connect.garmin.com/oauth2Confirm')
+        return {key: values[0] for key, values in parse_qs(url.query).items()}
+
+    def callback(self, state, token=None, user_id_response=None):
+        token = token or {"access_token": "GA", "refresh_token": "GR", "expires_in": 86400}
+        post, get = self.patch_http(
+            post={'return_value': FakeResponse(200, token)},
+            get={'return_value': user_id_response or FakeResponse(200, {"userId": "garmin-user"})})
+        return self.client.get(reverse('wearables:garmin_callback'), {'code': 'c', 'state': state}), post, get
+
+    def test_callback_proves_it_started_the_connect_with_pkce(self):
+        query = self.connect()
+        self.assertEqual((query['response_type'], query['code_challenge_method']), ('code', 'S256'))
+
+        resp, post, get = self.callback(query['state'])
+
+        self.assertEqual(resp.status_code, 302)
+        sent = post.call_args.kwargs['data']
+        self.assertEqual(post.call_args.args[0], views.GARMIN_TOKEN_URL)
+        self.assertEqual((sent['grant_type'], sent['code'], sent['redirect_uri']),
+                         ('authorization_code', 'c', query['redirect_uri']))
+        # Garmin accepts the code only if the verifier hashes to the challenge in the connect link
+        self.assertRegex(sent['code_verifier'], r'^[A-Za-z0-9._~-]{43,128}$')
+        digest = hashlib.sha256(sent['code_verifier'].encode()).digest()
+        self.assertEqual(base64.urlsafe_b64encode(digest).rstrip(b'=').decode(), query['code_challenge'])
+
+    def test_each_connect_attempt_has_its_own_verifier(self):
+        other = User.objects.create_user(username='other', password='pw')
+        self.assertNotEqual(views.garmin_code_verifier(views.make_state(self.user, 'garmin')),
+                            views.garmin_code_verifier(views.make_state(other, 'garmin')))
+
+    def test_callback_saves_the_link_and_asks_for_recent_workouts(self):
+        long_token = 'x' * 2000      # Garmin access tokens are JWTs, far longer than the other providers'
+        resp, post, get = self.callback(self.connect()['state'], token={
+            "access_token": long_token, "refresh_token": "GR", "expires_in": 86400})
+
+        conn = WearableConnection.objects.get(user=self.user, device_type='garmin')
+        self.assertEqual((conn.access_token, conn.refresh_token, conn.external_user_id),
+                         (long_token, 'GR', 'garmin-user'))
+        self.assertGreater(conn.expires_at, timezone.now() + timedelta(hours=23))
+        user_id_call, backfill_call = get.call_args_list
+        self.assertEqual(user_id_call.args[0], 'https://apis.garmin.com/wellness-api/rest/user/id')
+        self.assertEqual(backfill_call.args[0], 'https://apis.garmin.com/wellness-api/rest/backfill/activities')
+        window = backfill_call.kwargs['params']
+        self.assertEqual(window['summaryEndTimeInSeconds'] - window['summaryStartTimeInSeconds'], 3 * 86400)
+
+    def test_callback_without_a_garmin_user_id_saves_nothing(self):
+        resp, post, get = self.callback(self.connect()['state'], user_id_response=FakeResponse(500, text='oops'))
+        self.assertEqual(resp.status_code, 502)
+        self.assertFalse(WearableConnection.objects.exists())
+
+    def test_callback_survives_garmin_being_unreachable(self):
+        state = self.connect()['state']
+        self.patch_http(post={'side_effect': requests.ConnectionError('down')})
+        resp = self.client.get(reverse('wearables:garmin_callback'), {'code': 'c', 'state': state})
+        self.assertEqual(resp.status_code, 502)
+        self.assertFalse(WearableConnection.objects.exists())
+
+    def test_a_garmin_account_is_linked_to_one_user_at_a_time(self):
+        other = User.objects.create_user(username='other', password='pw')
+        WearableConnection.objects.create(user=other, device_type='garmin', access_token='a', refresh_token='r',
+                                          expires_at=timezone.now(), external_user_id='garmin-user')
+        self.callback(self.connect()['state'])
+        self.assertEqual([c.user for c in WearableConnection.objects.filter(external_user_id='garmin-user')],
+                         [self.user])
+
+    def test_ping_sync_saves_and_scores_a_run_once(self):
+        self.make_connection(device_type='garmin', expired=False)
+        post, get = self.patch_http(get={'return_value': FakeResponse(200, [garmin_activity('TRAIL_RUNNING')])})
+
+        self.assertEqual(views.sync_garmin_for_user(self.user, GARMIN_PING_URL)["workouts_added"], 1)
+        self.assertEqual(views.sync_garmin_for_user(self.user, GARMIN_PING_URL)["workouts_added"], 0)
+
+        self.assertEqual(get.call_args.args[0], GARMIN_PING_URL)      # pull token and all
+        self.assertEqual(get.call_args.kwargs['headers'], {'Authorization': 'Bearer A1'})
+        workout = Cardio.objects.get(user=self.user)
+        self.assertEqual((workout.activity, workout.external_id, workout.duration),
+                         ('Garmin: Trail Running', 'garmin_g-1', 30))
+        self.assertLess(abs(workout.date - (timezone.now() - timedelta(hours=3))), timedelta(seconds=5))
+        self.assertEqual(Profile.objects.get(user=self.user).score, views.strava_points('running', 30, 3.5))
+        self.assertIsNotNone(WearableConnection.objects.get().last_sync)
+
+    def test_ping_sync_skips_what_should_not_score(self):
+        self.make_connection(device_type='garmin', expired=False)
+        self.patch_http(get={'return_value': FakeResponse(200, [
+            garmin_activity(minutes=9, summary_id='short'),
+            garmin_activity('WALKING', minutes=40, summary_id='stroll', hours_ago=5),
+            garmin_activity('CYCLING', summary_id='leg', hours_ago=7, parentSummaryId='whole'),
+            garmin_activity(summary_id='imported', hours_ago=24 * 30),
+            {"summaryId": "no-start", "activityType": "RUNNING", "durationInSeconds": 3600},
+            garmin_activity('TENNIS', minutes=60, summary_id='tennis', hours_ago=9),
+        ])})
+
+        self.assertEqual(views.sync_garmin_for_user(self.user, GARMIN_PING_URL)["workouts_added"], 1)
+        self.assertFalse(Cardio.objects.exists())
+        self.assertEqual(Sport.objects.get().sport, 'Garmin: Tennis')
+
+    def test_ping_sync_only_ever_calls_garmin(self):
+        self.make_connection(device_type='garmin', expired=False)
+        post, get = self.patch_http()
+        for url in ('https://evil.example/wellness-api/rest/activities?token=x',
+                    'https://apis.garmin.com@evil.example/wellness-api/rest/activities?token=x',
+                    'http://apis.garmin.com/wellness-api/rest/activities?token=x',
+                    'https://apis.garmin.com/wellness-api/rest/user/registration'):
+            with self.subTest(url), self.assertRaisesMessage(Exception, 'Unexpected Garmin callback URL'):
+                views.sync_garmin_for_user(self.user, url)
+        get.assert_not_called()
+
+    def test_expired_token_is_refreshed_before_the_ping_is_read(self):
+        conn = self.make_connection(device_type='garmin', expired=True)
+        post, get = self.patch_http(post={'return_value': FakeResponse(200, REFRESH_OK)},
+                                    get={'return_value': FakeResponse(200, [])})
+
+        views.sync_garmin_for_user(self.user, GARMIN_PING_URL)
+
+        self.assertEqual(post.call_args.args[0], views.GARMIN_TOKEN_URL)
+        self.assertEqual(post.call_args.kwargs['data']['refresh_token'], 'R1')
+        self.assertEqual(get.call_args.kwargs['headers'], {'Authorization': 'Bearer A2'})
+        conn.refresh_from_db()
+        self.assertEqual((conn.access_token, conn.refresh_token), ('A2', 'R2'))
+
+    def test_rejected_token_is_refreshed_when_the_task_retries(self):
+        conn = self.make_connection(device_type='garmin', expired=False)
+        post, get = self.patch_http(post={'return_value': FakeResponse(200, REFRESH_OK)},
+                                    get={'side_effect': [FakeResponse(401, {"error": "unauthorized"}),
+                                                         FakeResponse(200, [garmin_activity()])]})
+
+        with self.assertRaisesMessage(Exception, '401'):
+            tasks.sync_garmin_ping(self.user.id, GARMIN_PING_URL)
+        post.assert_not_called()
+
+        tasks.sync_garmin_ping(self.user.id, GARMIN_PING_URL)
+        post.assert_called_once()
+        self.assertEqual(Cardio.objects.count(), 1)
+
+    def test_webhook_queues_pings_for_linked_users_and_always_answers_200(self):
+        self.make_connection(device_type='garmin', expired=False, external_user_id='garmin-user')
+        body = {"activities": [
+            {"userId": "garmin-user", "callbackURL": GARMIN_PING_URL},
+            {"userId": "stranger", "callbackURL": GARMIN_PING_URL},
+            {"userId": "garmin-user", "summaryId": "pushed", "activityType": "RUNNING"},   # push, not ping
+            {"callbackURL": GARMIN_PING_URL},
+        ]}
+        with mock.patch.object(tasks.sync_garmin_ping, 'delay') as delay:
+            resp = self.client.post(reverse('wearables:garmin_webhook'), json.dumps(body),
+                                    content_type='application/json')
+            other = self.client.post(reverse('wearables:garmin_webhook'),
+                                     json.dumps({"userPermissionsChange": [{"userId": "garmin-user"}]}),
+                                     content_type='application/json')
+
+        self.assertEqual((resp.status_code, other.status_code), (200, 200))
+        delay.assert_called_once_with(self.user.id, GARMIN_PING_URL)
+        self.assertFalse(Cardio.objects.exists())
+
+    def test_webhook_ignores_pings_for_a_deactivated_link(self):
+        self.make_connection(device_type='garmin', is_active=False, external_user_id='garmin-user')
+        with mock.patch.object(tasks.sync_garmin_ping, 'delay') as delay:
+            resp = self.client.post(reverse('wearables:garmin_webhook'), json.dumps(
+                {"activities": [{"userId": "garmin-user", "callbackURL": GARMIN_PING_URL}]}),
+                content_type='application/json')
+        self.assertEqual(resp.status_code, 200)
+        delay.assert_not_called()
+
+    def test_deregistration_removes_only_that_garmin_link(self):
+        other = User.objects.create_user(username='other', password='pw')
+        self.make_connection(device_type='garmin', external_user_id='garmin-user')
+        self.make_connection(device_type='whoop', external_user_id='garmin-user')
+        self.make_connection(device_type='garmin', external_user_id=None, user=other)
+        for body in ({"deregistrations": [{}]}, {"deregistrations": [{"userId": "garmin-user"}]}):
+            resp = self.client.post(reverse('wearables:garmin_webhook'), json.dumps(body),
+                                    content_type='application/json')
+            self.assertEqual(resp.status_code, 200)
+        self.assertEqual([(c.user, c.device_type) for c in WearableConnection.objects.order_by('id')],
+                         [(self.user, 'whoop'), (other, 'garmin')])
+
+    def test_disconnect_tells_garmin_and_removes_the_link(self):
+        self.make_connection(device_type='garmin', expired=False)
+        with mock.patch.object(views.requests, 'delete', return_value=FakeResponse(204)) as delete:
+            resp = self.client.post(reverse('wearables:garmin_disconnect'), **self.auth())
+
+        self.assertEqual(resp.json()['message'], 'Disconnected 1 Garmin connection(s)')
+        self.assertEqual(delete.call_args.args[0], 'https://apis.garmin.com/wellness-api/rest/user/registration')
+        self.assertEqual(delete.call_args.kwargs['headers'], {'Authorization': 'Bearer A1'})
+        self.assertFalse(WearableConnection.objects.exists())
+
+    def test_disconnect_removes_the_link_even_if_garmin_cannot_be_told(self):
+        for is_active in (True, False):
+            with self.subTest(is_active=is_active):
+                self.make_connection(device_type='garmin', expired=False, is_active=is_active)
+                with mock.patch.object(views.requests, 'delete', side_effect=requests.Timeout('slow')):
+                    resp = self.client.post(reverse('wearables:garmin_disconnect'), **self.auth())
+                self.assertEqual(resp.status_code, 200)
+                self.assertFalse(WearableConnection.objects.exists())
+
+    def test_sync_button_asks_garmin_to_resend_recent_workouts(self):
+        self.make_connection(device_type='garmin', expired=False)
+        for status in (202, 409):
+            with self.subTest(status):
+                post, get = self.patch_http(get={'return_value': FakeResponse(status)})
+                resp = self.client.post(reverse('wearables:sync_garmin'), **self.auth())
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(get.call_args.args[0], 'https://apis.garmin.com/wellness-api/rest/backfill/activities')
+                mock.patch.stopall()
+
+        self.patch_http(get={'return_value': FakeResponse(403, {"errorMessage": "no permission"})})
+        resp = self.client.post(reverse('wearables:sync_garmin'), **self.auth())
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('403', resp.json()['error'])
+
+    def test_periodic_sync_keeps_the_garmin_token_alive_without_pulling(self):
+        conn = self.make_connection(device_type='garmin', expired=True)
+        post, get = self.patch_http(post={'return_value': FakeResponse(200, REFRESH_OK)})
+
+        tasks.sync_user_wearables(self.user.id)
+        tasks.sync_user_wearables(self.user.id)      # still fresh: no second refresh
+
+        post.assert_called_once()
+        get.assert_not_called()
+        conn.refresh_from_db()
+        self.assertEqual((conn.access_token, conn.refresh_token), ('A2', 'R2'))
+
+    def test_garmin_types_are_scored_under_the_names_the_points_lists_know(self):
+        for garmin_type, expected in {
+            'RUNNING': 'running', 'TREADMILL_RUNNING': 'running', 'VIRTUAL_RUN': 'running',
+            'INDOOR_CYCLING': 'cycling', 'MOUNTAIN_BIKING': 'cycling', 'VIRTUAL_RIDE': 'cycling',
+            'LAP_SWIMMING': 'swimming', 'INDOOR_ROWING': 'rowing', 'INDOOR_CARDIO': 'hiit',
+            'STRENGTH_TRAINING': 'strengthtraining', 'JUMP_ROPE': 'jumprope', 'YOGA': 'yoga',
+            'CASUAL_WALKING': 'walking', 'HIKING': 'hiking',
+        }.items():
+            with self.subTest(garmin_type):
+                kind = views.garmin_activity(garmin_type)
+                self.assertEqual(kind, expected)
+                self.assertTrue(kind in views.CARDIO or kind in views.EXCLUDED_ACTIVITIES)
+        # sports, and types that only look like cardio, are left alone
+        for garmin_type in ('TENNIS', 'MOTORCYCLING_V2', 'HORSEBACK_RIDING'):
+            self.assertNotIn(views.garmin_activity(garmin_type), views.CARDIO)
+
+    def test_status_reports_garmin(self):
+        self.make_connection(device_type='garmin', expired=False)
+        data = self.client.get(reverse('wearables:connection_status'), **self.auth()).json()
+        self.assertTrue(data['garmin'])
+        self.assertEqual([c['provider'] for c in data['connections']], ['garmin'])

@@ -36,6 +36,27 @@ def sync_user_wearables(user_id):
         except Exception as e:
             print(f"Whoop sync error for user {user_id}: {e}")
 
+    # Garmin workouts arrive through its webhook, so there is nothing to pull here. This only
+    # keeps the token alive: an unused Garmin refresh token expires after about 90 days.
+    if 'garmin' in active_device_types:
+        try:
+            from .views import fresh_garmin_connection
+            fresh_garmin_connection(user)
+        except Exception as e:
+            print(f"Garmin token refresh error for user {user_id}: {e}")
+
+
+# Queued by garmin_webhook. Retried because Garmin doesn't repeat a ping we answered with 200.
+@shared_task(autoretry_for=(Exception,), retry_backoff=60, max_retries=3)
+def sync_garmin_ping(user_id, callback_url):
+    from .views import sync_garmin_for_user
+    try:
+        user = User.objects.get(id=user_id)
+    except User.DoesNotExist:
+        return
+    sync_garmin_for_user(user, callback_url)
+
+
 @shared_task
 def sync_all_wearables():
     # Dispatch one task per user (deduplicated), not one per connection

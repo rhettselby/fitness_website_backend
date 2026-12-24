@@ -5,13 +5,15 @@ class WearableConnection (models.Model):
 
     DEVICE_CHOICES = [('oura', 'Oura Ring'),
                        ('strava', 'Strava'),
-                         ('whoop', 'Whoop')]
+                         ('whoop', 'Whoop'),
+                           ('garmin', 'Garmin')]
     
     user = models.ForeignKey(User, on_delete = models.CASCADE)
     device_type = models.CharField(max_length = 75, choices = DEVICE_CHOICES)
     is_active = models.BooleanField(default = True)
-    access_token = models.CharField(max_length = 500)
-    refresh_token = models.CharField(max_length = 500)
+    # TextField: Garmin's access tokens are JWTs, well over the 500 characters these used to allow
+    access_token = models.TextField()
+    refresh_token = models.TextField()
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add = True)
     last_sync = models.DateTimeField(null = True, blank = True)

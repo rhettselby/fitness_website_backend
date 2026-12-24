@@ -1,41 +1,38 @@
 from django import forms
+from django.utils import timezone
 from . import models
 
 
-class GymForm(forms.ModelForm):
+class WorkoutForm(forms.ModelForm):
+    # Optional ISO datetime for when the workout happened. Without it the workout is saved as now.
+    date = forms.DateTimeField(required=False)
+
+    def clean_date(self):
+        return self.cleaned_data["date"] or timezone.now()
+
+
+class GymForm(WorkoutForm):
     class Meta:
         model = models.Gym
-        fields = ['activity'] # dont include date in the form because it is an auto-generated field
-        widgets = {
-            'date': forms.DateTimeInput(attrs={'type': 'datetime-local'}),
-        }
+        fields = ['activity', 'date']
 
 
-
-class CardioForm(forms.ModelForm):
+class CardioForm(WorkoutForm):
     class Meta:
         model = models.Cardio
-        fields = ['activity', 'duration']
-        widgets = {
-            'date': forms.DateTimeInput(attrs={'type': 'datetime-local'}),
-        }
+        fields = ['activity', 'duration', 'date']
 
-class SportForm(forms.ModelForm):
+
+class SportForm(WorkoutForm):
     class Meta:
         model = models.Sport
-        fields = ['sport', 'duration', 'level']
-        widgets = {
-            'date': forms.DateTimeInput(attrs={'type': 'datetime-local'}),
-        }
+        fields = ['sport', 'duration', 'level', 'date']
 
-class BoozeForm(forms.ModelForm):
+
+class BoozeForm(WorkoutForm):
     class Meta:
         model = models.Booze
-        fields = ['number_of_drinks', 'drinks']
-        widgets = {
-            'date': forms.DateTimeInput(attrs={'type': 'datetime-local'}),
-        }
-
+        fields = ['number_of_drinks', 'drinks', 'date']
 
 
 class CommentForm(forms.ModelForm):

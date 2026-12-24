@@ -7,11 +7,12 @@ from rest_framework_simplejwt.tokens import AccessToken
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from django.contrib.auth.models import User
 from django.core import signing
+from django.utils.crypto import salted_hmac
 from django.db import transaction
 from django.db.models import F, Q
 import os
-from datetime import timedelta
-from urllib.parse import quote
+from datetime import datetime, timedelta, timezone as dt_timezone
+from urllib.parse import quote, urlencode
 from .models import WearableConnection
 from fitness.models import Cardio, Sport
 from profile_page.models import Profile
@@ -38,6 +39,13 @@ STRAVA_REDIRECT_URI = os.environ.get('STRAVA_REDIRECT_URI')
 WHOOP_CLIENT_ID = os.environ.get('WHOOP_CLIENT_ID')
 WHOOP_CLIENT_SECRET = os.environ.get('WHOOP_CLIENT_SECRET')
 WHOOP_REDIRECT_URI = 'https://fitnesswebsitebackend-production.up.railway.app/api/wearables/whoop/callback/'
+
+
+GARMIN_CLIENT_ID = os.environ.get('GARMIN_CLIENT_ID')
+GARMIN_CLIENT_SECRET = os.environ.get('GARMIN_CLIENT_SECRET')
+GARMIN_REDIRECT_URI = os.environ.get(
+    'GARMIN_REDIRECT_URI',
+    'https://fitnesswebsitebackend-production.up.railway.app/api/wearables/garmin/callback/')
 
 #Helper Function
 def get_user_from_token(request):
@@ -80,9 +88,9 @@ def read_state(state, provider):
     return data["user"] if data["provider"] == provider else None
 
 
-##### OAuth token refresh (shared by Oura / Strava / Whoop) #####
+##### OAuth token refresh (shared by Oura / Strava / Whoop / Garmin) #####
 #
-# All three providers rotate refresh tokens: every refresh returns a new refresh_token and
+# All four providers rotate refresh tokens: every refresh returns a new refresh_token and
 # invalidates the previous one, and Whoop (ORY Hydra) treats re-use of an old one as theft
 # and revokes the whole grant. Two things went wrong with the old inline refresh blocks:
 #   * any non-200 from the token endpoint was treated as final. Whoop's endpoint returns
@@ -335,7 +343,9 @@ def whoop_points(activity, duration, intensity):
 
 
 DUPLICATE_WINDOW = timedelta(minutes=5)
-POINTS = {'Oura': oura_points, 'Strava': strava_points, 'Whoop': whoop_points}
+POINTS = {'Oura': oura_points, 'Strava': strava_points, 'Whoop': whoop_points,
+          # Garmin reports what Strava does (type, duration, average speed), so it is scored the same way
+          'Garmin': strava_points}
 
 
 def add_workout(user, provider, workout_id, name, activity, start, duration, intensity=None):
@@ -1296,6 +1306,311 @@ def whoop_disconnect(request):
 
 
 
+################GARMIN###################################
+#
+# Garmin works differently from the other three:
+#   * Its OAuth needs PKCE: a one-off secret (code_verifier) whose hash goes in the connect link.
+#   * Workouts can't be polled. Garmin "pings" garmin_webhook when a user uploads something,
+#     and the ping carries the only URL the new activities can be read from.
+#   * A refresh token dies after about 90 days unused, so the periodic sync refreshes tokens
+#     even for users who haven't worked out (see wearables/tasks.py).
+
+GARMIN_API = 'https://apis.garmin.com/wellness-api/rest'
+GARMIN_TOKEN_URL = 'https://connectapi.garmin.com/di-oauth2-service/oauth/token'
+GARMIN_LOOKBACK = timedelta(days=3)   # as far back as the periodic Oura/Whoop sync looks
+
+# Garmin has several activityType values per sport (TRAIL_RUNNING, INDOOR_CYCLING,
+# LAP_SWIMMING, ...). A type containing one of these words is scored as the name beside it,
+# which is one the points lists near the top of this file already know.
+GARMIN_ACTIVITY_WORDS = {
+    'running': 'running', 'run': 'running',
+    'cycling': 'cycling', 'biking': 'cycling', 'ride': 'cycling', 'cyclocross': 'cycling',
+    'handcycling': 'cycling',
+    'swimming': 'swimming', 'rowing': 'rowing', 'skating': 'skating', 'stair': 'stairstepper',
+    'cardio': 'hiit',
+    'walking': 'walking', 'walk': 'walking', 'hiking': 'hiking', 'breathwork': 'meditation',
+}
+
+
+def garmin_activity(activity_type):
+    key = activity_type.lower()
+    for word in key.split('_'):
+        if word in GARMIN_ACTIVITY_WORDS:
+            return GARMIN_ACTIVITY_WORDS[word]
+    return key.replace('_', '')   # STRENGTH_TRAINING -> strengthtraining, JUMP_ROPE -> jumprope
+
+
+def garmin_code_verifier(state):
+    """The PKCE secret for one connect attempt. It is derived from the signed state with our
+    secret key, so the callback can rebuild it without anything being stored in between."""
+    return salted_hmac('wearables.garmin.pkce', state, algorithm='sha256').hexdigest()
+
+
+def fresh_garmin_connection(user):
+    """The user's Garmin connection, with an access token that is safe to use."""
+    try:
+        connection = WearableConnection.objects.get(
+            user=user,
+            device_type='garmin',
+            is_active=True
+        )
+    except WearableConnection.DoesNotExist:
+        raise Exception("Garmin Not Connected")
+
+    return ensure_fresh_token(
+        connection,
+        token_url=GARMIN_TOKEN_URL,
+        client_id=GARMIN_CLIENT_ID,
+        client_secret=GARMIN_CLIENT_SECRET,
+        provider_label='Garmin',
+    )
+
+
+@csrf_exempt
+def garmin_connect(request):
+
+    user = get_user_from_token(request)
+
+    if not user:
+        return JsonResponse({'error': 'Authentication Required'}, status=401)
+
+    state = make_state(user, 'garmin')
+    challenge = hashlib.sha256(garmin_code_verifier(state).encode()).digest()
+
+    auth_url = "https://connect.garmin.com/oauth2Confirm?" + urlencode({
+        'client_id': GARMIN_CLIENT_ID,
+        'response_type': 'code',
+        'redirect_uri': GARMIN_REDIRECT_URI,
+        'code_challenge': base64.urlsafe_b64encode(challenge).rstrip(b'=').decode(),
+        'code_challenge_method': 'S256',
+        'state': state,
+    })
+
+    return JsonResponse({"auth_url": auth_url})
+
+
+@csrf_exempt
+def garmin_callback(request):
+
+    code = request.GET.get('code')
+    state = request.GET.get('state')
+
+    if not code or not state:
+        return JsonResponse({"error": "Invalid callback"}, status=400)
+
+    user_id = read_state(state, 'garmin')
+    if user_id is None:
+        return JsonResponse({"error": "Invalid state parameter"}, status=400)
+
+    try:
+        user = User.objects.get(id=user_id)
+    except User.DoesNotExist:
+        return JsonResponse({"error": "User Not Found"}, status=404)
+
+    try:
+        # Exchange authorization code for access token
+        token_response = requests.post(
+            GARMIN_TOKEN_URL,
+            data={
+                'grant_type': 'authorization_code',
+                'code': code,
+                'code_verifier': garmin_code_verifier(state),
+                'redirect_uri': GARMIN_REDIRECT_URI,
+                'client_id': GARMIN_CLIENT_ID,
+                'client_secret': GARMIN_CLIENT_SECRET,
+            },
+            timeout=TOKEN_REQUEST_TIMEOUT,
+        )
+        if token_response.status_code != 200:
+            logger.error("Garmin token exchange failed: %s - %s",
+                         token_response.status_code, token_response.text[:300])
+            return JsonResponse({"error": "Failed to exchange token"}, status=400)
+        token_data = token_response.json()
+
+        # Pings identify the user by this ID, so a link saved without it would never sync
+        id_response = requests.get(
+            f'{GARMIN_API}/user/id',
+            headers={'Authorization': f'Bearer {token_data["access_token"]}'},
+            timeout=REQUEST_TIMEOUT,
+        )
+        garmin_user_id = id_response.json().get('userId') if id_response.status_code == 200 else None
+    except requests.RequestException as exc:
+        logger.error("Garmin unreachable while linking user %s: %s", user.id, exc)
+        return JsonResponse({"error": "Could not reach Garmin"}, status=502)
+
+    if not garmin_user_id:
+        logger.error("Garmin returned no user ID for user %s: %s", user.id, id_response.status_code)
+        return JsonResponse({"error": "Could not read Garmin user ID"}, status=502)
+
+    WearableConnection.objects.update_or_create(
+        user=user,
+        device_type='garmin',
+        defaults={
+            'access_token': token_data['access_token'],
+            'refresh_token': token_data['refresh_token'],
+            'expires_at': timezone.now() + timedelta(seconds=token_data['expires_in']),
+            'is_active': True,
+            'external_user_id': garmin_user_id,
+            'refresh_failures': 0,
+        }
+    )
+    # A Garmin account feeds one user: unlink it from anyone else so a workout can't score twice
+    WearableConnection.objects.filter(
+        device_type='garmin', external_user_id=garmin_user_id).exclude(user=user).delete()
+
+    try:
+        request_garmin_backfill(user)
+    except Exception as exc:
+        logger.warning("Garmin backfill after linking user %s failed: %s", user.id, exc)
+
+    return redirect('https://www.rhetts-fitness-community.com/connect')
+
+
+def request_garmin_backfill(user):
+    """Ask Garmin to send the last few days of activities again. They arrive at garmin_webhook
+    like any others. Garmin only agrees if the user allowed historical data when linking."""
+    connection = fresh_garmin_connection(user)
+
+    end = int(timezone.now().timestamp())
+    response = requests.get(
+        f'{GARMIN_API}/backfill/activities',
+        params={'summaryStartTimeInSeconds': end - int(GARMIN_LOOKBACK.total_seconds()),
+                'summaryEndTimeInSeconds': end},
+        headers={'Authorization': f'Bearer {connection.access_token}'},
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    if response.status_code == 401:
+        mark_token_expired(connection)
+    # 202 = accepted, 409 = Garmin is already sending this period
+    if response.status_code not in (200, 202, 409):
+        raise Exception(f"Garmin backfill failed: {response.status_code} - {response.text[:300]}")
+
+    return {"success": True, "workouts_added": 0,
+            "message": f"Asked Garmin to send the last {GARMIN_LOOKBACK.days} days of workouts"}
+
+
+def sync_garmin_for_user(user, callback_url):
+    """Save the activities a Garmin ping points at."""
+    # The URL arrives in an unsigned webhook and we send the user's token to it: Garmin only
+    if not callback_url.startswith(f'{GARMIN_API}/activities?'):
+        raise Exception(f"Unexpected Garmin callback URL: {callback_url.split('?')[0]}")
+
+    connection = fresh_garmin_connection(user)
+
+    response = requests.get(
+        callback_url,
+        headers={'Authorization': f'Bearer {connection.access_token}'},
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    if response.status_code == 401:
+        mark_token_expired(connection)
+        raise Exception("Failed to fetch Garmin data: 401 (token rejected — will refresh on next sync)")
+    if response.status_code != 200:
+        raise Exception(f"Failed to fetch Garmin data: {response.status_code} - {response.text[:300]}")
+
+    oldest = timezone.now() - GARMIN_LOOKBACK
+    workouts_added = 0
+    for activity in response.json():
+        # A multisport activity arrives whole and again as each leg: count only the whole
+        if activity.get('parentSummaryId') or not activity.get('startTimeInSeconds'):
+            continue
+        start = datetime.fromtimestamp(activity['startTimeInSeconds'], tz=dt_timezone.utc)
+        duration = (activity.get('durationInSeconds') or 0) // 60
+        garmin_type = activity.get('activityType') or 'Unknown Activity'
+        kind = garmin_activity(garmin_type)
+        if duration < 10 or (kind in EXCLUDED_ACTIVITIES and duration < 45):
+            continue
+        # Pings cover whatever was just uploaded, however old: don't score an imported history
+        if start < oldest:
+            continue
+        if add_workout(user, 'Garmin', activity.get('summaryId') or activity.get('activityId'),
+                       garmin_type.replace('_', ' ').title(), kind, start, duration,
+                       activity.get('averageSpeedInMetersPerSecond')):
+            workouts_added += 1
+
+    connection.last_sync = timezone.now()
+    connection.save(update_fields=['last_sync', 'updated_at'])
+
+    print(f"Garmin sync complete: {workouts_added} workouts added")
+    return {"success": True, "workouts_added": workouts_added}
+
+
+@csrf_exempt
+def sync_garmin(request):
+    user = get_user_from_token(request)
+
+    if not user:
+        return JsonResponse({'error': 'Authentication Required'}, status=401)
+
+    try:
+        return JsonResponse(request_garmin_backfill(user))
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=400)
+
+
+@csrf_exempt
+def garmin_webhook(request):
+    """Garmin's notifications. Point Activities (as ping, not push), Deregistrations and
+    User Permissions at this URL in Garmin's Endpoint Configuration."""
+    from .tasks import sync_garmin_ping
+
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    # The user removed our access from their Garmin account: same as disconnecting here
+    for item in data.get('deregistrations', []):
+        if item.get('userId'):
+            WearableConnection.objects.filter(device_type='garmin', external_user_id=item['userId']).delete()
+
+    for ping in data.get('activities', []):
+        garmin_user_id, callback_url = ping.get('userId'), ping.get('callbackURL')
+        connection = garmin_user_id and WearableConnection.objects.filter(
+            device_type='garmin',
+            external_user_id=garmin_user_id,
+            is_active=True
+        ).first()
+
+        if not connection or not callback_url:
+            logger.warning("Ignored Garmin notification for user %s (not linked, or sent as push instead of ping)",
+                           garmin_user_id)
+            continue
+        # Garmin wants its answer straight away, so the worker does the fetching
+        sync_garmin_ping.delay(connection.user_id, callback_url)
+
+    # Always 200 (as for Whoop): anything else makes Garmin send the notification again
+    return JsonResponse({'status': 'success'})
+
+
+@csrf_exempt
+def garmin_disconnect(request):
+    user = get_user_from_token(request)
+
+    if not user:
+        return JsonResponse({'error': 'Authentication Required'}, status=401)
+
+    # Garmin requires being told, otherwise it keeps the link and keeps pinging us
+    try:
+        connection = fresh_garmin_connection(user)
+        requests.delete(
+            f'{GARMIN_API}/user/registration',
+            headers={'Authorization': f'Bearer {connection.access_token}'},
+            timeout=REQUEST_TIMEOUT,
+        )
+    except Exception as exc:
+        logger.warning("Could not remove Garmin registration for user %s: %s", user.id, exc)
+
+    count, _ = WearableConnection.objects.filter(user=user, device_type='garmin').delete()
+
+    return JsonResponse({
+        'success': True,
+        'message': f'Disconnected {count} Garmin connection(s)'
+    })
+
+
 ###Check Connection Status Functino 
 
 @csrf_exempt
@@ -1312,6 +1627,7 @@ def check_connection_status(request):
         'oura': False,
         'strava': False,
         'whoop': False,
+        'garmin': False,
         'connections': [],
         # Providers whose connection was switched off because the provider kept rejecting
         # our refresh token; the user has to go through the connect flow again. (Explicit

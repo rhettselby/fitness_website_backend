@@ -19,10 +19,8 @@ from django.urls import path, include
 from . import views
 from django.conf.urls.static import static
 from django.conf import settings
-from rest_framework_simplejwt.views import (
-    TokenObtainPairView,
-    TokenRefreshView,
-)
+from rest_framework_simplejwt.views import TokenObtainPairView
+from users.views import TokenRefreshOr401View
 
 urlpatterns = [
    #path('admin/', admin.site.urls),
@@ -59,8 +57,8 @@ urlpatterns = [
 
     #JWT Authentication Routes
     path('api/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
-    path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
-    path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    # Our subclass answers 401 (not 500) for a deleted user's token
+    path('api/token/refresh/', TokenRefreshOr401View.as_view(), name='token_refresh'),
 
     #wearables
     path('api/wearables/', include('wearables.urls')),

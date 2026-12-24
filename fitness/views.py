@@ -15,8 +15,11 @@ from rest_framework_simplejwt.tokens import AccessToken
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from django.contrib.auth.models import User
 from notifications.tasks import send_comment_notification
+from django.core.cache import cache
 import cloudinary.uploader
 from groups.tasks import VERIFIABLE_WORKOUTS, verify_workout_image
+from users.tasks import delete_cloudinary_photos
+from .voice import VoiceServiceError, parse_workout, transcribe
 
 
 
@@ -325,6 +328,61 @@ def add_booze(request):
     )
 
 
+MAX_WORKOUT_TEXT_LENGTH = 2000
+MAX_RECORDING_BYTES = 5 * 1024 * 1024  # a minute of phone audio is about 1 MB
+MAX_PARSES_PER_DAY = 30
+
+
+def count_parse(user):
+    """Count one more parse for the user today, and return the total."""
+    # Django's default in-memory cache is enough while gunicorn runs a single worker. The counts
+    # reset on deploy, which is fine for a spending cap.
+    key = f"parse-workout:{user.id}:{timezone.now().date()}"
+    cache.add(key, 0, timeout=24 * 60 * 60)
+    return cache.incr(key)
+
+
+@csrf_exempt
+def parse_workout_api(request):
+    """Turn a recording ('audio') or a description ('text') into add-workout fields. Saves nothing."""
+    if request.method != "POST":
+        return JsonResponse({"success": False, "error": "Only Post Allowed"}, status=405)
+
+    user = get_user_from_token(request)
+    if not user:
+        return JsonResponse({"success": False, "error": "Authentication required"}, status=401)
+
+    audio = request.FILES.get("audio")
+    text = request.POST.get("text", "").strip()
+
+    if audio is None and not text:
+        return JsonResponse({"success": False, "error": "Send either 'text' or 'audio'"}, status=400)
+    if audio is not None and not (audio.content_type or "").startswith("audio/"):
+        return JsonResponse({"success": False, "error": "'audio' must be an audio file"}, status=400)
+    if audio is not None and audio.size > MAX_RECORDING_BYTES:
+        return JsonResponse({"success": False, "error": "That recording is too long. Keep it under a minute."}, status=413)
+    if count_parse(user) > MAX_PARSES_PER_DAY:
+        return JsonResponse({"success": False, "error": "You've reached today's limit. You can still add workouts by hand."}, status=429)
+
+    # Once there's a transcript, every response includes it, so a failure never costs the user their words.
+    try:
+        if audio is not None:
+            text = transcribe(audio)
+            if not text:
+                return JsonResponse({"success": False, "error": "We couldn't hear anything in that recording."}, status=422)
+        if len(text) > MAX_WORKOUT_TEXT_LENGTH:
+            return JsonResponse({"success": False, "error": "That description is too long.", "transcript": text}, status=413)
+        workout = parse_workout(text)
+    except VoiceServiceError as e:
+        print(f"Voice logging failed for user {user.id}: {e}")
+        return JsonResponse({"success": False, "error": "Something went wrong on our end. Please try again.", "transcript": text}, status=502)
+
+    if workout is None:
+        return JsonResponse({"success": False, "error": "We couldn't find a workout in that.", "transcript": text}, status=422)
+
+    return JsonResponse({"success": True, "transcript": text, "workout": workout})
+
+
 @csrf_exempt
 def add_comment_api_jwt(request):
 
@@ -491,11 +549,16 @@ def add_image(request, workout_id):
             return JsonResponse({"error": "Workout not found"}, status = 404)
 
         if 'image' in request.FILES:
+            # Remember the photo being replaced: once the workout points at the new one,
+            # nothing else knows the old one is still on Cloudinary.
+            old_photo_id = workout.image.public_id if workout.image else None
             workout.image = request.FILES['image']
             #must save to db so cloudinary processes before extracting url
             workout.save()
             exercise = workout.sport if isinstance(workout, Sport) else workout.activity
             try:
+                if old_photo_id and old_photo_id != workout.image.public_id:
+                    delete_cloudinary_photos.delay([old_photo_id])
                 verify_workout_image.delay(workout.image.url, exercise, workout_type, workout.id, workout.user.id)
             except Exception as e:
                 return JsonResponse({"error": str(e)}, status = 500)
