@@ -770,6 +770,24 @@ class GarminTests(WearableTestCase):
         digest = hashlib.sha256(sent['code_verifier'].encode()).digest()
         self.assertEqual(base64.urlsafe_b64encode(digest).rstrip(b'=').decode(), query['code_challenge'])
 
+    def test_connect_refuses_to_build_a_link_without_credentials(self):
+        for name in ('GARMIN_CLIENT_ID', 'GARMIN_CLIENT_SECRET'):
+            with self.subTest(name), mock.patch.object(views, name, None), self.assertLogs(views.logger, 'ERROR'):
+                resp = self.client.get(reverse('wearables:garmin_connect'), **self.auth())
+                self.assertEqual(resp.status_code, 500)
+                self.assertNotIn('auth_url', resp.json())
+
+    def test_callback_without_a_code_logs_what_garmin_sent(self):
+        post, get = self.patch_http()
+        with self.assertLogs(views.logger, 'WARNING') as logs:
+            resp = self.client.get(reverse('wearables:garmin_callback'),
+                                   {'error': 'invalid_client', 'state': 'whatever'})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("['error', 'state']", logs.output[0])
+        self.assertIn('invalid_client', logs.output[0])
+        self.assertNotIn('whatever', logs.output[0])
+        post.assert_not_called()
+
     def test_each_connect_attempt_has_its_own_verifier(self):
         other = User.objects.create_user(username='other', password='pw')
         self.assertNotEqual(views.garmin_code_verifier(views.make_state(self.user, 'garmin')),

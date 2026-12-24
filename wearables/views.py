@@ -1316,7 +1316,7 @@ def whoop_disconnect(request):
 #     even for users who haven't worked out (see wearables/tasks.py).
 
 GARMIN_API = 'https://apis.garmin.com/wellness-api/rest'
-GARMIN_TOKEN_URL = 'https://connectapi.garmin.com/di-oauth2-service/oauth/token'
+GARMIN_TOKEN_URL = 'https://diauth.garmin.com/di-oauth2-service/oauth/token'
 GARMIN_LOOKBACK = timedelta(days=3)   # as far back as the periodic Oura/Whoop sync looks
 
 # Garmin has several activityType values per sport (TRAIL_RUNNING, INDOOR_CYCLING,
@@ -1374,6 +1374,11 @@ def garmin_connect(request):
     if not user:
         return JsonResponse({'error': 'Authentication Required'}, status=401)
 
+    # Without these Garmin takes the login and then sends the user back with no code
+    if not GARMIN_CLIENT_ID or not GARMIN_CLIENT_SECRET:
+        logger.error("Garmin connect failed: GARMIN_CLIENT_ID / GARMIN_CLIENT_SECRET are not set")
+        return JsonResponse({'error': 'Garmin is not configured on the server'}, status=500)
+
     state = make_state(user, 'garmin')
     challenge = hashlib.sha256(garmin_code_verifier(state).encode()).digest()
 
@@ -1396,6 +1401,9 @@ def garmin_callback(request):
     state = request.GET.get('state')
 
     if not code or not state:
+        # Garmin refused the request or the user declined; the log is the only record of why
+        logger.warning("Garmin sent the user back without a code. Parameters: %s, error: %s %s",
+                       sorted(request.GET), request.GET.get('error'), request.GET.get('error_description'))
         return JsonResponse({"error": "Invalid callback"}, status=400)
 
     user_id = read_state(state, 'garmin')
