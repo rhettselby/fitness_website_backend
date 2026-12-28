@@ -32,7 +32,7 @@ def points(workout_type:str, activity:str, duration:float):
         if activity.lower() not in EXCLUDED_ACTIVITIES:
             points += duration
         else:
-            points // 2
+            points = points // 2
 
     elif workout_type == "gym":
         points = 150
