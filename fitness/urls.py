@@ -10,6 +10,7 @@ urlpatterns = [
   path('add/sport/', views.add_sport, name="add_sport"),
   path('add/booze/', views.add_booze, name="add_booze"),
   path('parse-workout/', views.parse_workout_api, name="parse_workout"),
+  path('gym-tab/', views.gym_tab_api, name="gym_tab"),
   path("api/comments/<str:workout_type>/<int:workout_id>/", views.get_comments_api, name='get_comments_api'),
   path("api/comments/", views.add_comment_api_jwt, name = 'add_comment_api_jwt'),
   path("api/likes/", views.toggle_like_api_jwt, name = 'toggle_like_api_jwt'),

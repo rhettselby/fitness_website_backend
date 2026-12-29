@@ -1,9 +1,11 @@
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 import json
+from django.db import transaction
+from django.db.models import F, OuterRef, Q, Subquery
 from django.http import JsonResponse
 from django.shortcuts import render, redirect
-from .models import Booze, Cardio, Gym, Comment, Like, Sport, Workout
+from .models import Booze, Cardio, Exercise, Gym, GymSet, Comment, Like, Sport, Workout
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
 from .forms import BoozeForm, GymForm, CardioForm, CommentForm, SportForm
@@ -18,6 +20,7 @@ from notifications.tasks import send_comment_notification
 from django.core.cache import cache
 import cloudinary.uploader
 from groups.tasks import VERIFIABLE_WORKOUTS, verify_workout_image
+from profile_page.models import Profile
 from users.tasks import delete_cloudinary_photos
 from .voice import VoiceServiceError, parse_workout, transcribe
 
@@ -46,6 +49,83 @@ def points(workout_type:str, activity:str, duration:float):
 
     integer_points = int(points)
     return integer_points
+
+
+def add_points(user, score):
+    """Add a new workout's points to the user's profile.
+
+    The database does the addition, so a change made at the same moment (the weekly reset,
+    a photo bonus) isn't overwritten. Call this last inside the workout's transaction: it
+    locks the profile row, which shouldn't be held while a photo uploads.
+    """
+    if not Profile.objects.filter(user=user).update(score=F("score") + score):
+        Profile.objects.create(user=user, score=score)
+
+
+def exercise_problem(exercises):
+    """What is wrong with the exercises sent to add/gym, or None if they can be saved."""
+    if not isinstance(exercises, list):
+        return "exercises must be a list"
+    for exercise in exercises:
+        name = exercise.get("name") if isinstance(exercise, dict) else None
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 75:
+            return "Each exercise needs a name of 75 characters or fewer"
+        sets = exercise.get("sets")
+        if not isinstance(sets, list) or not sets:
+            return f"{name.strip()} needs at least one set"
+        for s in sets:
+            reps, weight = (s.get("reps"), s.get("weight")) if isinstance(s, dict) else (None, None)
+            # type() rather than isinstance(), which would let True through as 1
+            if type(reps) is not int or not 1 <= reps <= 9999:
+                return f"{name.strip()}: reps must be a whole number from 1 to 9,999"
+            if type(weight) not in (int, float) or not 0 <= weight <= 9999:
+                return f"{name.strip()}: weight must be a number from 0 to 9,999"
+    return None
+
+
+def save_sets(gym, exercises):
+    """Save each set of a new gym workout as a row, in 2 queries (3 with new exercises)."""
+    if not exercises:
+        return
+    # Names match ignoring capitals. One that matches nothing becomes the user's own exercise.
+    known = {e.name.lower(): e for e in Exercise.objects.filter(Q(user=None) | Q(user=gym.user))}
+    new_names = {}
+    for exercise in exercises:
+        name = exercise["name"].strip()
+        if name.lower() not in known:
+            new_names.setdefault(name.lower(), name)
+    for created in Exercise.objects.bulk_create(Exercise(name=name, user=gym.user) for name in new_names.values()):
+        known[created.name.lower()] = created
+
+    GymSet.objects.bulk_create(
+        GymSet(
+            gym=gym,
+            exercise=known[exercise["name"].strip().lower()],
+            exercise_order=order,
+            set_number=number,
+            reps=s["reps"],
+            weight=s["weight"],
+        )
+        for order, exercise in enumerate(exercises, 1)
+        for number, s in enumerate(exercise["sets"], 1)
+    )
+
+
+def gym_json(gym):
+    """A gym workout as add/gym returns it."""
+    return {
+        "id": gym.id,
+        "user": {
+            "id" : gym.user_id,
+            "username": gym.user.username,
+        },
+        "activity": gym.activity,
+        "date": gym.date.isoformat(),
+        "comment_count": gym.comment_count,
+        "score": gym.score,
+        "exercises": gym.exercises,
+        "image_url": gym.image.url if gym.image else None,
+    }
 
 
 ### Helper function for JWT Authentication
@@ -101,13 +181,26 @@ def add_gym_api_jwt(request):
 
     #Retrieve User inputed Exercises
     body = request.POST
-    exercises = json.loads(body.get('exercises', '[]'))
+    try:
+        exercises = json.loads(body.get('exercises', '[]'))
+    except json.JSONDecodeError:
+        exercises = None
+    problem = exercise_problem(exercises)
+    if problem:
+        return JsonResponse({"success": False, "error": problem}, status = 400)
 
     form = GymForm(body)
 
     if form.is_valid():
         obj = form.save(commit=False)
         obj.user = user
+
+        # The Gym tab sends when the workout started. If that workout is already saved, this is
+        # a retry (the first answer never arrived), so return it and add no points.
+        if obj.started_at:
+            saved = Gym.objects.filter(user=user, started_at=obj.started_at).first()
+            if saved:
+                return JsonResponse({"success": True, "gym": gym_json(saved), "message": "Gym workout already added"})
 
         if 'image' in request.FILES:
             obj.image = request.FILES['image']
@@ -116,33 +209,22 @@ def add_gym_api_jwt(request):
         activity = obj.activity
         duration = 0
 
-        score = points(workout_type, activity, duration)
-        user.profile.score += score
-        user.profile.save()
-
         #add score and exercises to workout object
-        obj.score = score
+        obj.score = points(workout_type, activity, duration)
         obj.exercises = exercises
-        obj.save()
+
+        # The workout, its sets and its points are saved together or not at all.
+        with transaction.atomic():
+            obj.save()
+            save_sets(obj, exercises)
+            add_points(user, obj.score)
 
         if obj.image:
             verify_workout_image.delay(obj.image.url, obj.activity, "gym", obj.id, obj.user.id)
 
         return JsonResponse({
             "success": True,
-            "gym": {
-                "id": obj.id,
-                "user": {
-                    "id" : obj.user_id,
-                    "username": obj.user.username,
-                },
-                "activity": obj.activity,
-                "date": obj.date.isoformat(),
-                "comment_count": obj.comment_count,
-                "score": score,
-                "exercises": exercises,
-                "image_url": obj.image.url if obj.image else None,
-            },
+            "gym": gym_json(obj),
             "message": "Gym workout added successfully"
         }, status = 201)
     
@@ -181,11 +263,11 @@ def add_cardio_api_jwt(request):
         duration = obj.duration
 
         score = points(workout_type, activity, duration)
-        user.profile.score += score
-        user.profile.save()
-
         obj.score = score
-        obj.save()
+        # The workout and its points are saved together or not at all.
+        with transaction.atomic():
+            obj.save()
+            add_points(user, score)
         if obj.image:
             verify_workout_image.delay(obj.image.url, obj.activity, "cardio", obj.id, obj.user.id)
         return JsonResponse({
@@ -238,11 +320,11 @@ def add_sport(request):
         duration = obj.duration
 
         score = points(workout_type, sport, duration)
-        user.profile.score += score
-        user.profile.save()
-
         obj.score = score
-        obj.save()
+        # The workout and its points are saved together or not at all.
+        with transaction.atomic():
+            obj.save()
+            add_points(user, score)
 
         if obj.image:
             verify_workout_image.delay(obj.image.url, obj.sport, "sport", obj.id, obj.user.id)
@@ -297,12 +379,12 @@ def add_booze(request):
         duration = obj.number_of_drinks
 
         score = points(workout_type, activity, duration)
-        user.profile.score += score
-        user.profile.save()
-
-        # No image verification: there's no exercise for a booze photo to be evidence of.
         obj.score = score
-        obj.save()
+        # The workout and its points are saved together or not at all.
+        # No image verification: there's no exercise for a booze photo to be evidence of.
+        with transaction.atomic():
+            obj.save()
+            add_points(user, score)
 
         return JsonResponse({
             "success": True,
@@ -326,6 +408,73 @@ def add_booze(request):
         {"success": False, "errors": form.errors},
         status=400
     )
+
+
+def set_json(gym_set):
+    return {"reps": gym_set.reps, "weight": float(gym_set.weight)}
+
+
+def gym_tab_api(request):
+    """Everything the Gym tab needs, in one request.
+
+    'exercises' is every exercise the user can pick (the built-in ones and their own), each with
+    the sets from the last time they did it. 'recent' is the workouts they can repeat.
+    Each query below runs once, however much the user has logged.
+    """
+    if request.method != "GET":
+        return JsonResponse({"success": False, "error": "Only GET allowed"}, status=405)
+
+    user = get_user_from_token(request)
+    if not user:
+        return JsonResponse({"success": False, "error": "Authentication required"}, status=401)
+
+    # Every exercise, with the user's latest workout that included it
+    last_gym = (
+        GymSet.objects.filter(exercise=OuterRef("pk"), gym__user=user)
+        .order_by("-gym__date", "-gym_id")
+        .values("gym_id")[:1]
+    )
+    exercises = list(
+        Exercise.objects.filter(Q(user=None) | Q(user=user))
+        .annotate(last_gym=Subquery(last_gym))
+        .order_by("name")
+    )
+
+    # The sets of all those workouts at once, grouped by workout and exercise
+    last_sets = {}
+    for gym_set in GymSet.objects.filter(gym__in={e.last_gym for e in exercises if e.last_gym}):
+        last_sets.setdefault((gym_set.gym_id, gym_set.exercise_id), []).append(set_json(gym_set))
+
+    # The newest workout of each name, out of the last 20 that have sets
+    workouts = (
+        Gym.objects.filter(user=user, sets__isnull=False)
+        .distinct()
+        .order_by("-date")
+        .prefetch_related("sets__exercise")[:20]
+    )
+    recent = {}
+    for gym in workouts:
+        recent.setdefault(gym.activity.lower(), gym)
+
+    return JsonResponse({
+        "exercises": [
+            {"name": e.name, "last_sets": last_sets.get((e.last_gym, e.id), [])} for e in exercises
+        ],
+        "recent": [
+            {"name": gym.activity, "date": gym.date.isoformat(), "exercises": exercises_json(gym)}
+            for gym in list(recent.values())[:5]
+        ],
+    })
+
+
+def exercises_json(gym):
+    """A workout's sets grouped into its exercises, in the order they were done."""
+    exercises = {}
+    # .all() reads the prefetched sets. A .filter() or .order_by() here would query again per workout.
+    for gym_set in gym.sets.all():
+        exercise = exercises.setdefault(gym_set.exercise_order, {"name": gym_set.exercise.name, "sets": []})
+        exercise["sets"].append(set_json(gym_set))
+    return list(exercises.values())
 
 
 MAX_WORKOUT_TEXT_LENGTH = 2000

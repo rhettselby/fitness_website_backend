@@ -156,7 +156,7 @@ def parse_workout(text):
         response = client.messages.create(
             model=PARSE_MODEL,
             max_tokens=8000,
-            output_config={"effort": "low", "format": WORKOUT_FORMAT},
+            output_config={"effort": "medium", "format": WORKOUT_FORMAT},
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": text}],
         )

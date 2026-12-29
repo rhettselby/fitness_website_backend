@@ -54,6 +54,12 @@ class Cardio(Workout):
 class Gym(Workout):
     activity = models.CharField(max_length = 75)
     exercises = models.JSONField(default=list)
+    # When the Gym tab started this workout. A retried save sends the same value, so the
+    # workout is only logged once.
+    started_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'started_at'], name='uniq_gym_start')]
 
 
     @property #properties turn a method into an attribute, computed on access
@@ -63,7 +69,26 @@ class Gym(Workout):
     def workout_type(self):
         return 'gym'
 
-    
+
+# A lift the Gym tab can log, such as "Bench Press".
+class Exercise(models.Model):
+    name = models.CharField(max_length=75)
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.CASCADE)  # null = built-in
+
+
+# One set of a gym workout. Sets belong to Gym because Workout is abstract and has no table.
+class GymSet(models.Model):
+    gym = models.ForeignKey(Gym, related_name="sets", on_delete=models.CASCADE)
+    exercise = models.ForeignKey(Exercise, on_delete=models.RESTRICT)
+    exercise_order = models.PositiveSmallIntegerField()  # the exercise's place in the workout
+    set_number = models.PositiveSmallIntegerField()      # 1, 2, 3...
+    reps = models.PositiveSmallIntegerField()
+    weight = models.DecimalField(max_digits=6, decimal_places=2)  # pounds
+
+    class Meta:
+        ordering = ["exercise_order", "set_number"]
+
+
 class Comment(models.Model):
     user = models.ForeignKey('auth.User', on_delete=models.CASCADE)
     text = models.TextField()

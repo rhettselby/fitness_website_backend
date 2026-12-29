@@ -1,4 +1,4 @@
-"""Tests for photo verification and likes.
+"""Tests for photo verification, likes, workout points and the Gym tab.
 
 A workout photo queues ``groups.tasks.verify_workout_image``, which asks Claude whether the photo
 shows the workout and, the first time it does, marks the workout verified and awards the bonus to
@@ -13,13 +13,15 @@ from cloudinary import CloudinaryResource
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework_simplejwt.tokens import AccessToken
 
 from groups.tasks import VERIFICATION_BONUS, verify_workout_image
 from profile_page.models import Profile
-from .models import Booze, Cardio, Comment, Gym, Sport
+from .models import Booze, Cardio, Comment, Exercise, Gym, GymSet, Sport
 
 
 def make_user(username, score=0):
@@ -277,3 +279,275 @@ class AddWorkoutDateTests(TestCase):
         self.assertFalse(Cardio.objects.exists())
         self.alice.profile.refresh_from_db()
         self.assertEqual(self.alice.profile.score, 0)
+
+
+# Each add endpoint: its model, the fields it needs, and the points it awards.
+ADD_ENDPOINTS = [
+    (Gym, "gym", {"activity": "Push day"}, 150),
+    (Cardio, "cardio", {"activity": "Running", "duration": 30}, 130),
+    (Sport, "sport", {"sport": "Basketball", "duration": 60, "level": "recreational"}, 100),
+    (Booze, "booze", {"number_of_drinks": 2, "drinks": '["beer"]'}, 24),
+]
+
+
+class WorkoutPointsTests(TestCase):
+    """A workout and its points are saved together, and the points are added in the database."""
+
+    def setUp(self):
+        self.alice = make_user("alice", score=500)
+        self.client.raise_request_exception = False  # a crash in a view is a 500, as in production
+
+    def add(self, workout_type, fields, user=None):
+        token = AccessToken.for_user(user or self.alice)
+        return self.client.post(f"/api/fitness/add/{workout_type}/", fields, HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def score(self, user=None):
+        return Profile.objects.get(user=user or self.alice).score
+
+    def test_a_normal_save_creates_one_workout_and_adds_its_points_once(self):
+        total = 500
+        for model, workout_type, fields, earned in ADD_ENDPOINTS:
+            with self.subTest(workout_type):
+                res = self.add(workout_type, fields)
+                total += earned
+
+                self.assertEqual(res.status_code, 201, res.content)
+                self.assertEqual(model.objects.get().score, earned)
+                self.assertEqual(self.score(), total)
+
+    def test_when_the_workout_fails_to_save_no_points_are_added(self):
+        for model, workout_type, fields, _ in ADD_ENDPOINTS:
+            with self.subTest(workout_type), mock.patch.object(model, "save", side_effect=RuntimeError("upload failed")):
+                self.assertEqual(self.add(workout_type, fields).status_code, 500)
+
+                self.assertEqual(self.score(), 500)
+                self.assertFalse(model.objects.exists())
+
+    def test_when_the_points_fail_to_save_no_workout_is_kept(self):
+        for model, workout_type, fields, _ in ADD_ENDPOINTS:
+            with self.subTest(workout_type), mock.patch("fitness.views.add_points", side_effect=RuntimeError):
+                self.assertEqual(self.add(workout_type, fields).status_code, 500)
+
+                self.assertFalse(model.objects.exists())
+
+    def test_a_score_change_during_the_request_is_not_overwritten(self):
+        def user_loaded_before_the_weekly_reset(request):
+            self.alice.profile  # loaded with 500 points
+            Profile.objects.filter(user=self.alice).update(score=0)
+            return self.alice
+
+        for _, workout_type, fields, earned in ADD_ENDPOINTS:
+            with self.subTest(workout_type), mock.patch(
+                "fitness.views.get_user_from_token", side_effect=user_loaded_before_the_weekly_reset
+            ):
+                self.add(workout_type, fields)
+
+                self.assertEqual(self.score(), earned)  # not 500 + earned
+
+    def test_a_user_without_a_profile_gets_one_with_the_points(self):
+        bob = User.objects.create_user(username="bob", password="pw")
+
+        self.add("gym", {"activity": "Push day"}, user=bob)
+
+        self.assertEqual(self.score(bob), 150)
+
+
+def exercise(name, *sets):
+    """An exercise as the apps send it: exercise("Squat", (5, 225), (5, 225))."""
+    return {"name": name, "sets": [{"reps": reps, "weight": weight} for reps, weight in sets]}
+
+
+class GymSetTests(TestCase):
+    """Saving a gym workout's sets through add/gym, and reading them back through gym-tab."""
+
+    def setUp(self):
+        self.alice = make_user("alice")
+        self.bob = make_user("bob")
+
+    def add(self, user, exercises, **fields):
+        # A string is sent as it is, to test a body that isn't the JSON the apps send.
+        sent = exercises if isinstance(exercises, str) else json.dumps(exercises)
+        data = {"activity": "Leg day", "exercises": sent, **fields}
+        return self.client.post(
+            "/api/fitness/add/gym/", data, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(user)}"
+        )
+
+    def gym_tab(self, user):
+        res = self.client.get("/api/fitness/gym-tab/", HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(user)}")
+        self.assertEqual(res.status_code, 200)
+        return res.json()
+
+    def last_sets(self, user):
+        return {e["name"]: e["last_sets"] for e in self.gym_tab(user)["exercises"]}
+
+    def score(self, user):
+        return Profile.objects.get(user=user).score
+
+    # --- saving
+
+    def test_saving_without_started_at_still_works_and_creates_a_row_per_set(self):
+        # The web app and Add Workout send this: no started_at.
+        exercises = [exercise("squat", (5, 225), (3, 242.5)), exercise("Zercher Carry", (10, 0))]
+
+        res = self.add(self.alice, exercises)
+
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.json()["gym"]["score"], 150)
+        self.assertEqual(Gym.objects.get().exercises, exercises)  # the JSON copy is still written
+        self.assertEqual(
+            list(GymSet.objects.values_list("exercise__name", "exercise_order", "set_number", "reps", "weight")),
+            [("Squat", 1, 1, 5, 225), ("Squat", 1, 2, 3, 242.5), ("Zercher Carry", 2, 1, 10, 0)],
+        )
+        # "squat" matched the built-in Squat, and the unknown name became Alice's own exercise.
+        self.assertEqual(Exercise.objects.filter(name__iexact="squat").count(), 1)
+        self.assertEqual(Exercise.objects.get(name="Zercher Carry").user, self.alice)
+
+    def test_a_workout_without_exercises_still_saves(self):
+        res = self.client.post(
+            "/api/fitness/add/gym/",
+            {"activity": "Push day"},
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.alice)}",
+        )
+
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertFalse(GymSet.objects.exists())
+
+    def test_bad_exercises_are_rejected_without_saving_or_scoring(self):
+        bad = [
+            "not json",
+            '{"name": "Squat"}',
+            [exercise("", (5, 225))],
+            [exercise("x" * 76, (5, 225))],
+            [exercise("Squat")],
+            [exercise("Squat", (0, 225))],
+            [exercise("Squat", (2.5, 225))],
+            [exercise("Squat", (10000, 225))],
+            [exercise("Squat", (True, 225))],
+            [exercise("Squat", (5, -1))],
+            [exercise("Squat", (5, 10000))],
+            [exercise("Squat", (5, None))],
+            [exercise("Squat", (5, 225)), "Deadlift"],
+        ]
+        for exercises in bad:
+            with self.subTest(exercises):
+                res = self.add(self.alice, exercises)
+
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("error", res.json())
+        self.assertFalse(Gym.objects.exists())
+        self.assertEqual(self.score(self.alice), 0)
+
+    def test_saving_twice_with_the_same_started_at_logs_one_workout(self):
+        started_at = "2026-12-28T18:04:00.000Z"
+        exercises = [exercise("Squat", (5, 225))]
+
+        first = self.add(self.alice, exercises, started_at=started_at)
+        retry = self.add(self.alice, exercises, started_at=started_at)
+
+        self.assertEqual((first.status_code, retry.status_code), (201, 200))
+        self.assertEqual(retry.json()["gym"]["id"], first.json()["gym"]["id"])
+        self.assertEqual(Gym.objects.count(), 1)
+        self.assertEqual(GymSet.objects.count(), 1)
+        self.assertEqual(self.score(self.alice), 150)
+
+        # Someone else who started at the same moment, and Alice's next workout, are new workouts.
+        self.assertEqual(self.add(self.bob, exercises, started_at=started_at).status_code, 201)
+        self.assertEqual(self.add(self.alice, exercises, started_at="2026-12-29T18:04:00.000Z").status_code, 201)
+        self.assertEqual(self.score(self.alice), 300)
+
+    def test_saving_30_exercises_takes_as_many_queries_as_saving_2(self):
+        names = list(Exercise.objects.filter(user=None).values_list("name", flat=True)[:30])
+
+        def queries_to_save(count):
+            with CaptureQueriesContext(connection) as queries:
+                res = self.add(self.alice, [exercise(name, (8, 100), (8, 100)) for name in names[:count]])
+            self.assertEqual(res.status_code, 201, res.content)
+            return len(queries)
+
+        self.assertEqual(queries_to_save(30), queries_to_save(2))
+        self.assertEqual(GymSet.objects.count(), 64)
+
+    # --- reading
+
+    def test_gym_tab_shows_last_time_and_the_newest_workout_of_each_name(self):
+        self.add(
+            self.alice,
+            [exercise("Squat", (5, 225), (5, 225)), exercise("Leg Press", (10, 300))],
+            date="2026-12-20T10:00:00Z",
+        )
+        self.add(self.alice, [exercise("Squat", (5, 235), (4, 235))], date="2026-12-24T10:00:00Z")
+        self.add(self.alice, [exercise("Bench Press", (8, 182.5))], activity="Push day", date="2026-12-22T10:00:00Z")
+
+        tab = self.gym_tab(self.alice)
+
+        last_sets = {e["name"]: e["last_sets"] for e in tab["exercises"]}
+        self.assertEqual(len(last_sets), Exercise.objects.filter(user=None).count())
+        self.assertEqual(last_sets["Squat"], [{"reps": 5, "weight": 235}, {"reps": 4, "weight": 235}])
+        self.assertEqual(last_sets["Leg Press"], [{"reps": 10, "weight": 300}])  # from the older leg day
+        self.assertEqual(last_sets["Bench Press"], [{"reps": 8, "weight": 182.5}])
+        self.assertEqual(last_sets["Deadlift"], [])
+        self.assertEqual(
+            tab["recent"],
+            [
+                {
+                    "name": "Leg day",
+                    "date": "2026-12-24T10:00:00+00:00",
+                    "exercises": [exercise("Squat", (5, 235), (4, 235))],
+                },
+                {
+                    "name": "Push day",
+                    "date": "2026-12-22T10:00:00+00:00",
+                    "exercises": [exercise("Bench Press", (8, 182.5))],
+                },
+            ],
+        )
+
+    def test_gym_tab_takes_as_many_queries_for_100_workouts_as_for_1(self):
+        def add_workout(number):
+            exercises = [exercise("Squat", (5, 225)), exercise(f"Custom lift {number % 9}", (8, 50), (8, 50))]
+            self.add(self.alice, exercises, activity=f"Day {number % 7}")
+
+        add_workout(0)
+        with CaptureQueriesContext(connection) as queries:
+            self.gym_tab(self.alice)
+        self.assertEqual(len(queries), 6)  # 5, plus 1 to load the user
+
+        for number in range(1, 100):
+            add_workout(number)
+        with self.assertNumQueries(6):
+            tab = self.gym_tab(self.alice)
+        self.assertEqual(len(tab["recent"]), 5)
+
+    def test_users_never_see_each_others_exercises_or_numbers(self):
+        self.add(self.alice, [exercise("Squat", (5, 225)), exercise("Zercher Carry", (10, 95))])
+
+        tab = self.gym_tab(self.bob)
+        last_sets = {e["name"]: e["last_sets"] for e in tab["exercises"]}
+
+        self.assertNotIn("Zercher Carry", last_sets)
+        self.assertEqual(last_sets["Squat"], [])
+        self.assertEqual(tab["recent"], [])
+
+        # Bob typing the same name gets his own exercise, not Alice's.
+        self.add(self.bob, [exercise("zercher carry", (10, 45))])
+        self.assertEqual(Exercise.objects.filter(name__iexact="zercher carry").count(), 2)
+        self.assertEqual(self.last_sets(self.alice)["Zercher Carry"], [{"reps": 10, "weight": 95}])
+
+    def test_gym_tab_requires_login(self):
+        self.assertEqual(self.client.get("/api/fitness/gym-tab/").status_code, 401)
+
+    def test_deleting_an_account_with_sets_and_custom_exercises_works(self):
+        self.add(self.alice, [exercise("Squat", (5, 225)), exercise("Zercher Carry", (10, 95))])
+        self.add(self.bob, [exercise("Squat", (5, 135))])
+
+        res = self.client.post(
+            "/users/api/delete-account-jwt/",
+            json.dumps({"password": "pw"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.alice)}",
+        )
+
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertFalse(Exercise.objects.filter(name="Zercher Carry").exists())
+        self.assertEqual(GymSet.objects.count(), 1)  # Bob's set, and the built-in Squat, are untouched
+        self.assertEqual(self.last_sets(self.bob)["Squat"], [{"reps": 5, "weight": 135}])

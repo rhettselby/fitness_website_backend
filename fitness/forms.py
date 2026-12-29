@@ -14,7 +14,7 @@ class WorkoutForm(forms.ModelForm):
 class GymForm(WorkoutForm):
     class Meta:
         model = models.Gym
-        fields = ['activity', 'date']
+        fields = ['activity', 'date', 'started_at']
 
 
 class CardioForm(WorkoutForm):
