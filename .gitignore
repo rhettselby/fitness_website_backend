@@ -1,3 +1,6 @@
 .env
 agents/.env
 **/.env 
+
+# Editor backups (Emacs saves .env as .env~)
+*~

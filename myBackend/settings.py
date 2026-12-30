@@ -198,7 +198,7 @@ ALLOWED_HOSTS = [
     ".up.railway.app",
     "fitnesswebsitebackend-production.up.railway.app",  # Update to correct domain
     "localhost",
-    "127.0.0.1"
+    "127.0.0.1","rhetts-macbook-air.local",
 ]
 
 ALLOWED_HOSTS += os.environ.get("DEV_HOSTS", "").split()

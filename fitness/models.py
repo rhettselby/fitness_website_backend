@@ -78,6 +78,7 @@ class Exercise(models.Model):
 
 # One set of a gym workout. Sets belong to Gym because Workout is abstract and has no table.
 class GymSet(models.Model):
+    # Migration 0020 makes Postgres cascade too, for workouts deleted straight from the database.
     gym = models.ForeignKey(Gym, related_name="sets", on_delete=models.CASCADE)
     exercise = models.ForeignKey(Exercise, on_delete=models.RESTRICT)
     exercise_order = models.PositiveSmallIntegerField()  # the exercise's place in the workout

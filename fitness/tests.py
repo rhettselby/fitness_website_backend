@@ -358,7 +358,7 @@ def exercise(name, *sets):
 
 
 class GymSetTests(TestCase):
-    """Saving a gym workout's sets through add/gym, and reading them back through gym-tab."""
+    """Saving a gym workout's sets through add/gym, reading them back through gym-tab, and editing them."""
 
     def setUp(self):
         self.alice = make_user("alice")
@@ -370,6 +370,16 @@ class GymSetTests(TestCase):
         data = {"activity": "Leg day", "exercises": sent, **fields}
         return self.client.post(
             "/api/fitness/add/gym/", data, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(user)}"
+        )
+
+    def edit(self, user, workout_id, body):
+        # A string is sent as it is, to test a body that isn't JSON.
+        sent = body if isinstance(body, str) else json.dumps(body)
+        return self.client.patch(
+            f"/api/fitness/api/update_gym/{workout_id}/",
+            sent,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(user)}",
         )
 
     def gym_tab(self, user):
@@ -469,14 +479,16 @@ class GymSetTests(TestCase):
 
     # --- reading
 
-    def test_gym_tab_shows_last_time_and_the_newest_workout_of_each_name(self):
-        self.add(
+    def test_gym_tab_shows_last_time_and_every_recent_workout_newest_first(self):
+        old_legs = self.add(
             self.alice,
             [exercise("Squat", (5, 225), (5, 225)), exercise("Leg Press", (10, 300))],
             date="2026-12-20T10:00:00Z",
         )
-        self.add(self.alice, [exercise("Squat", (5, 235), (4, 235))], date="2026-12-24T10:00:00Z")
-        self.add(self.alice, [exercise("Bench Press", (8, 182.5))], activity="Push day", date="2026-12-22T10:00:00Z")
+        new_legs = self.add(self.alice, [exercise("Squat", (5, 235), (4, 235))], date="2026-12-24T10:00:00Z")
+        push = self.add(
+            self.alice, [exercise("Bench Press", (8, 182.5))], activity="Push day", date="2026-12-22T10:00:00Z"
+        )
 
         tab = self.gym_tab(self.alice)
 
@@ -490,14 +502,23 @@ class GymSetTests(TestCase):
             tab["recent"],
             [
                 {
+                    "id": new_legs.json()["gym"]["id"],
                     "name": "Leg day",
                     "date": "2026-12-24T10:00:00+00:00",
                     "exercises": [exercise("Squat", (5, 235), (4, 235))],
                 },
                 {
+                    "id": push.json()["gym"]["id"],
                     "name": "Push day",
                     "date": "2026-12-22T10:00:00+00:00",
                     "exercises": [exercise("Bench Press", (8, 182.5))],
+                },
+                # The older workout of the same name is listed too.
+                {
+                    "id": old_legs.json()["gym"]["id"],
+                    "name": "Leg day",
+                    "date": "2026-12-20T10:00:00+00:00",
+                    "exercises": [exercise("Squat", (5, 225), (5, 225)), exercise("Leg Press", (10, 300))],
                 },
             ],
         )
@@ -516,7 +537,7 @@ class GymSetTests(TestCase):
             add_workout(number)
         with self.assertNumQueries(6):
             tab = self.gym_tab(self.alice)
-        self.assertEqual(len(tab["recent"]), 5)
+        self.assertEqual(len(tab["recent"]), 20)  # the newest 20, though only 7 names are in use
 
     def test_users_never_see_each_others_exercises_or_numbers(self):
         self.add(self.alice, [exercise("Squat", (5, 225)), exercise("Zercher Carry", (10, 95))])
@@ -551,3 +572,84 @@ class GymSetTests(TestCase):
         self.assertFalse(Exercise.objects.filter(name="Zercher Carry").exists())
         self.assertEqual(GymSet.objects.count(), 1)  # Bob's set, and the built-in Squat, are untouched
         self.assertEqual(self.last_sets(self.bob)["Squat"], [{"reps": 5, "weight": 135}])
+
+    def test_deleting_a_gym_workout_deletes_its_sets_and_keeps_the_exercise_names(self):
+        self.add(self.alice, [exercise("Squat", (5, 225)), exercise("Zercher Carry", (10, 95))])
+        self.add(self.bob, [exercise("Squat", (5, 135))])
+
+        Gym.objects.get(user=self.alice).delete()
+
+        self.assertEqual(GymSet.objects.count(), 1)  # only Bob's set is left
+        # The names stay in the list, so Alice can pick them for her next workout.
+        self.assertTrue(Exercise.objects.filter(name="Zercher Carry", user=self.alice).exists())
+        self.assertTrue(Exercise.objects.filter(name="Squat", user=None).exists())
+
+    # --- editing
+
+    def test_an_edit_replaces_the_sets_and_leaves_the_score_and_date_alone(self):
+        started_at = "2026-12-20T09:00:00.000Z"
+        added = self.add(
+            self.alice, [exercise("Squat", (5, 225), (5, 225))], date="2026-12-20T10:00:00Z", started_at=started_at
+        )
+        gym_id = added.json()["gym"]["id"]
+        edited = [exercise("Squat", (5, 235)), exercise("Zercher Carry", (10, 95))]
+
+        res = self.edit(self.alice, gym_id, {"activity": "  Heavy legs ", "exercises": edited})
+
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["gym"]["activity"], "Heavy legs")
+        self.assertEqual(
+            list(GymSet.objects.values_list("exercise__name", "exercise_order", "set_number", "reps", "weight")),
+            [("Squat", 1, 1, 5, 235), ("Zercher Carry", 2, 1, 10, 95)],
+        )
+        gym = Gym.objects.get()
+        self.assertEqual(gym.exercises, edited)  # the JSON copy changes with the rows
+        self.assertEqual((gym.score, gym.date.isoformat()), (150, "2026-12-20T10:00:00+00:00"))
+        self.assertEqual(self.score(self.alice), 150)  # an edit earns no points
+        # A retry of the first save still finds this workout, so it can't be logged twice.
+        self.assertEqual(self.add(self.alice, edited, started_at=started_at).json()["gym"]["id"], gym_id)
+        # History and "last time" both show the edit.
+        self.assertEqual(
+            self.gym_tab(self.alice)["recent"],
+            [{"id": gym_id, "name": "Heavy legs", "date": "2026-12-20T10:00:00+00:00", "exercises": edited}],
+        )
+        self.assertEqual(self.last_sets(self.alice)["Squat"], [{"reps": 5, "weight": 235}])
+
+    def test_a_bad_edit_changes_nothing(self):
+        exercises = [exercise("Squat", (5, 225))]
+        gym_id = self.add(self.alice, exercises).json()["gym"]["id"]
+        bad = [
+            "not json",
+            [exercise("Squat", (5, 235))],  # JSON, but not the object the endpoint takes
+            {"exercises": exercises},
+            {"activity": "   ", "exercises": exercises},
+            {"activity": "x" * 76, "exercises": exercises},
+            {"activity": "Heavy legs"},
+            {"activity": "Heavy legs", "exercises": []},
+            {"activity": "Heavy legs", "exercises": [exercise("Squat", (0, 225))]},
+        ]
+        for body in bad:
+            with self.subTest(body):
+                res = self.edit(self.alice, gym_id, body)
+
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("error", res.json())
+        gym = Gym.objects.get()
+        self.assertEqual((gym.activity, gym.exercises), ("Leg day", exercises))
+        self.assertEqual(list(GymSet.objects.values_list("reps", "weight")), [(5, 225)])
+
+    def test_editing_someone_elses_workout_is_a_404(self):
+        gym_id = self.add(self.alice, [exercise("Squat", (5, 225))]).json()["gym"]["id"]
+
+        res = self.edit(self.bob, gym_id, {"activity": "Mine now", "exercises": [exercise("Squat", (1, 1))]})
+
+        self.assertEqual(res.status_code, 404)
+        self.assertEqual(Gym.objects.get().activity, "Leg day")
+        self.assertEqual(list(GymSet.objects.values_list("reps", "weight")), [(5, 225)])
+
+    def test_editing_requires_login_and_a_patch_request(self):
+        gym_id = self.add(self.alice, [exercise("Squat", (5, 225))]).json()["gym"]["id"]
+        url = f"/api/fitness/api/update_gym/{gym_id}/"
+
+        self.assertEqual(self.client.patch(url, "{}", content_type="application/json").status_code, 401)
+        self.assertEqual(self.client.post(url).status_code, 405)

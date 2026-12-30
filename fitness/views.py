@@ -84,7 +84,7 @@ def exercise_problem(exercises):
 
 
 def save_sets(gym, exercises):
-    """Save each set of a new gym workout as a row, in 2 queries (3 with new exercises)."""
+    """Save each set of a gym workout as a row, in 2 queries (3 with new exercises)."""
     if not exercises:
         return
     # Names match ignoring capitals. One that matches nothing becomes the user's own exercise.
@@ -418,7 +418,8 @@ def gym_tab_api(request):
     """Everything the Gym tab needs, in one request.
 
     'exercises' is every exercise the user can pick (the built-in ones and their own), each with
-    the sets from the last time they did it. 'recent' is the workouts they can repeat.
+    the sets from the last time they did it. 'recent' is their History: the 20 newest workouts
+    that have sets, newest first.
     Each query below runs once, however much the user has logged.
     """
     if request.method != "GET":
@@ -445,24 +446,21 @@ def gym_tab_api(request):
     for gym_set in GymSet.objects.filter(gym__in={e.last_gym for e in exercises if e.last_gym}):
         last_sets.setdefault((gym_set.gym_id, gym_set.exercise_id), []).append(set_json(gym_set))
 
-    # The newest workout of each name, out of the last 20 that have sets
+    # The 20 newest workouts that have sets
     workouts = (
         Gym.objects.filter(user=user, sets__isnull=False)
         .distinct()
         .order_by("-date")
         .prefetch_related("sets__exercise")[:20]
     )
-    recent = {}
-    for gym in workouts:
-        recent.setdefault(gym.activity.lower(), gym)
 
     return JsonResponse({
         "exercises": [
             {"name": e.name, "last_sets": last_sets.get((e.last_gym, e.id), [])} for e in exercises
         ],
         "recent": [
-            {"name": gym.activity, "date": gym.date.isoformat(), "exercises": exercises_json(gym)}
-            for gym in list(recent.values())[:5]
+            {"id": gym.id, "name": gym.activity, "date": gym.date.isoformat(), "exercises": exercises_json(gym)}
+            for gym in workouts
         ],
     })
 
@@ -765,6 +763,50 @@ def update_date(request, workout_id, workout_type):
         return JsonResponse({"Error": str(e)}, status=500)
 
 
-        
-        
+@csrf_exempt
+def update_gym(request, workout_id):
+    """Replace a gym workout's name and exercises.
 
+    The score, date, photo and started_at stay as they are, and no points are added: the
+    workout earned its points when it was logged.
+    """
+    if request.method != 'PATCH':
+        return JsonResponse({"error": "Only PATCH requests allowed"}, status=405)
+
+    user = get_user_from_token(request)
+    if not user:
+        return JsonResponse({"Error": "Authentication failed"}, status=401)
+
+    # Another user's workout is answered the same way as one that doesn't exist.
+    try:
+        gym = Gym.objects.get(id=workout_id, user=user)
+    except Gym.DoesNotExist:
+        return JsonResponse({"Error": "Workout not found"}, status=404)
+
+    try:
+        body = json.loads(request.body)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JsonResponse({"error": "Body must be a JSON object"}, status=400)
+
+    activity = body.get("activity")
+    exercises = body.get("exercises")
+    if not isinstance(activity, str) or not 1 <= len(activity.strip()) <= 75:
+        problem = "Enter a workout name of 75 characters or fewer"
+    elif exercises == []:
+        problem = "Keep at least one exercise"
+    else:
+        problem = exercise_problem(exercises)
+    if problem:
+        return JsonResponse({"error": problem}, status=400)
+
+    # The name, the JSON copy and the set rows change together or not at all.
+    with transaction.atomic():
+        gym.activity = activity.strip()
+        gym.exercises = exercises
+        gym.save(update_fields=["activity", "exercises"])
+        gym.sets.all().delete()
+        save_sets(gym, exercises)
+
+    return JsonResponse({"success": True, "gym": gym_json(gym)})
