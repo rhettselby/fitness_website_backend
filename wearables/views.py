@@ -588,7 +588,6 @@ def create_webhook_subscription(user_access_token):
     webhook_url = 'https://fitnesswebsitebackend-production.up.railway.app/api/wearables/oura/webhook/'
     
     print(f"Attempting to create webhook with URL: {webhook_url}")
-    print(f"Using verification token: {OURA_WEBHOOK_SECRET}")
 
     response = requests.post(
         'https://api.ouraring.com/v2/webhook/subscription',
