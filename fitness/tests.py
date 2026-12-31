@@ -93,6 +93,20 @@ class VerifyWorkoutImageTests(TestCase):
         self.assertTrue(self.verify())
         self.assertScores(100, 100)
 
+    def test_photo_is_sent_to_claude_over_https(self):
+        # Cloudinary's image.url is http://, which the Claude API rejects with a 400.
+        self.create.return_value = claude_reply(verified=True)
+
+        verify_workout_image(
+            "http://res.cloudinary.com/demo/image/upload/v1/run.jpg", "Running", "cardio", self.run.id, self.alice.id
+        )
+
+        image = self.create.call_args.kwargs["messages"][0]["content"][0]
+        self.assertEqual(
+            image["source"]["url"],
+            "https://res.cloudinary.com/demo/image/upload/w_1024,h_1024,c_limit,q_80/v1/run.jpg",
+        )
+
     def test_booze_and_unknown_types_skip_the_api(self):
         booze = Booze.objects.create(user=self.alice, number_of_drinks=2, drinks=["beer"])
 
@@ -556,6 +570,47 @@ class GymSetTests(TestCase):
 
     def test_gym_tab_requires_login(self):
         self.assertEqual(self.client.get("/api/fitness/gym-tab/").status_code, 401)
+
+    def past_gym(self, user, workout_id):
+        return self.client.get(
+            f"/api/fitness/api/gym/{workout_id}/", HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(user)}"
+        )
+
+    def test_a_workout_too_old_for_history_is_found_by_its_id(self):
+        squats = [exercise("Squat", (5, 225), (3, 242.5))]
+        old_id = self.add(self.alice, squats, date="2025-01-05T10:00:00Z").json()["gym"]["id"]
+        for _ in range(20):
+            self.add(self.alice, [exercise("Bench Press", (8, 185))])
+        self.assertNotIn(old_id, [recent["id"] for recent in self.gym_tab(self.alice)["recent"]])
+
+        res = self.past_gym(self.alice, old_id)
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(
+            res.json()["workout"],
+            {"id": old_id, "name": "Leg day", "date": "2025-01-05T10:00:00+00:00", "exercises": squats},
+        )
+
+    def test_a_workout_without_sets_is_found_with_no_exercises(self):
+        gym = Gym.objects.create(user=self.alice, activity="Push day")
+
+        res = self.past_gym(self.alice, gym.id)
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["workout"]["exercises"], [])
+
+    def test_someone_elses_workout_is_a_404_like_one_that_does_not_exist(self):
+        gym_id = self.add(self.alice, [exercise("Squat", (5, 225))]).json()["gym"]["id"]
+
+        self.assertEqual(self.past_gym(self.bob, gym_id).status_code, 404)
+        self.assertEqual(self.past_gym(self.bob, gym_id).json(), self.past_gym(self.alice, gym_id + 1).json())
+
+    def test_one_workout_requires_login_and_a_get_request(self):
+        gym_id = self.add(self.alice, [exercise("Squat", (5, 225))]).json()["gym"]["id"]
+        url = f"/api/fitness/api/gym/{gym_id}/"
+
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.assertEqual(self.client.post(url).status_code, 405)
 
     def test_deleting_an_account_with_sets_and_custom_exercises_works(self):
         self.add(self.alice, [exercise("Squat", (5, 225)), exercise("Zercher Carry", (10, 95))])

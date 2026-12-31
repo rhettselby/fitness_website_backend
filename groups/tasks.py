@@ -54,8 +54,11 @@ import anthropic
 
 # Cloudinary serves a resized copy straight from the delivery URL, so the API can be
 # pointed at a downscaled image without this worker ever downloading it. Anything that
-# isn't a Cloudinary delivery URL is passed through untouched.
+# isn't a Cloudinary delivery URL keeps its size.
+# image.url is http://, but the API only fetches https://. Cloudinary serves both.
 def downscaled(image_url: str) -> str:
+    if image_url.startswith('http://'):
+        image_url = 'https://' + image_url.removeprefix('http://')
     marker = '/image/upload/'
     head, sep, tail = image_url.partition(marker)
     if not sep:

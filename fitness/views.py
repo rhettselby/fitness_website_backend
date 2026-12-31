@@ -458,11 +458,29 @@ def gym_tab_api(request):
         "exercises": [
             {"name": e.name, "last_sets": last_sets.get((e.last_gym, e.id), [])} for e in exercises
         ],
-        "recent": [
-            {"id": gym.id, "name": gym.activity, "date": gym.date.isoformat(), "exercises": exercises_json(gym)}
-            for gym in workouts
-        ],
+        "recent": [past_gym_json(gym) for gym in workouts],
     })
+
+
+def past_gym_json(gym):
+    """A past gym workout as the Gym tab's History and the details screen show it."""
+    return {"id": gym.id, "name": gym.activity, "date": gym.date.isoformat(), "exercises": exercises_json(gym)}
+
+
+def past_gym_api(request, workout_id):
+    """One of the user's gym workouts, however old."""
+    if request.method != "GET":
+        return JsonResponse({"error": "Only GET allowed"}, status=405)
+
+    user = get_user_from_token(request)
+    if not user:
+        return JsonResponse({"error": "Authentication required"}, status=401)
+
+    # Another user's workout is answered the same way as one that doesn't exist.
+    gym = Gym.objects.filter(id=workout_id, user=user).prefetch_related("sets__exercise").first()
+    if gym is None:
+        return JsonResponse({"error": "Workout not found"}, status=404)
+    return JsonResponse({"workout": past_gym_json(gym)})
 
 
 def exercises_json(gym):

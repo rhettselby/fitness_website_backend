@@ -521,7 +521,7 @@ def sync_oura_for_user(user, days_back=7):
     # update_fields: never write token columns from a possibly-stale in-memory instance
     connection.save(update_fields=['last_sync', 'updated_at'])
 
-    print(f"Oura sync complete: {workouts_added} workouts added")
+   # print(f"Oura sync complete: {workouts_added} workouts added")
     return {"success": True, "workouts_added": workouts_added}
 
 
@@ -767,7 +767,7 @@ def sync_strava_for_user(user, days_back=30):
     connection.last_sync = timezone.now()
     connection.save(update_fields=['last_sync', 'updated_at'])
 
-    print(f"Strava sync complete: {workouts_added} workouts added")
+   # print(f"Strava sync complete: {workouts_added} workouts added")
     return {"success": True, "workouts_added": workouts_added}
 
 @csrf_exempt
@@ -1075,7 +1075,7 @@ def sync_whoop_for_user(user, days_back=30):
     connection.last_sync = timezone.now()
     connection.save(update_fields=['last_sync', 'updated_at'])
 
-    print(f"Whoop sync complete: {workouts_added} workouts added")
+    #print(f"Whoop sync complete: {workouts_added} workouts added")
     return {"success": True, "workouts_added": workouts_added}
 
 

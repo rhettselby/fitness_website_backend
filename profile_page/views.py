@@ -1,8 +1,10 @@
+from collections import Counter
 from datetime import date
 import json
 from django.http import JsonResponse
 from django.shortcuts import render, redirect
-from fitness.models import Booze, Cardio, Gym, Sport
+from fitness.models import Booze, Cardio, Gym, GymSet, Sport
+from groups.models import WeeklyScore
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
 from . import forms
@@ -117,6 +119,27 @@ def get_workout_type(w):
         return "unknown"
 
 
+def personal_records(user):
+    """The heaviest set of the user's 5 most logged exercises. Bodyweight exercises go by reps."""
+    best, times_logged = {}, Counter()
+    sets = GymSet.objects.filter(gym__user=user).order_by("-weight", "-reps")
+    for name, reps, weight in sets.values_list("exercise__name", "reps", "weight"):
+        times_logged[name] += 1
+        best.setdefault(name, {"name": name, "reps": reps, "weight": float(weight)})
+    return [best[name] for name, _ in times_logged.most_common(5)]
+
+
+def trophies(user):
+    """How many finished weeks the user won, and their best finish (None before the first one)."""
+    mine = dict(WeeklyScore.objects.filter(user=user).values_list("week_start", "score"))
+    ranks = dict.fromkeys(mine, 1)
+    for week, score in WeeklyScore.objects.filter(week_start__in=mine).values_list("week_start", "score"):
+        if score > mine[week]:
+            ranks[week] += 1
+    finishes = list(ranks.values())
+    return {"wins": finishes.count(1), "best_rank": min(finishes, default=None)}
+
+
 ### JWT Authentication
 
 @csrf_exempt
@@ -169,6 +192,8 @@ def viewpage_api_jwt(request):
         },
         "profile": profile_data,
         "workouts": workouts,
+        "records": personal_records(user),
+        "trophies": trophies(user),
     })
 
 
