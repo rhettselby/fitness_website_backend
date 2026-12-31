@@ -16,7 +16,7 @@ def sync_user_wearables(user_id):
         user = User.objects.get(id=user_id)
     except User.DoesNotExist:
        print(f"Sync error: user {user_id} not found")
-        return
+       return
 
     active_device_types = set(
         WearableConnection.objects
